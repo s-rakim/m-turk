@@ -22,7 +22,10 @@ mod imp {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         GetAsyncKeyState, VK_CONTROL, VK_LWIN, VK_MENU, VK_RETURN, VK_RWIN, VK_TAB,
     };
+    use windows_sys::core::BOOL;
+    use windows_sys::Win32::Foundation::{HWND, LPARAM};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumChildWindows, EnumWindows, GetClassNameW, IsWindowVisible,
         GetAncestor, GetForegroundWindow, GetGUIThreadInfo, GetWindowLongPtrW, GetWindowTextW,
         GetWindowThreadProcessId, IsWindow, PostMessageW, SetWindowLongPtrW, SetWindowPos,
         GA_ROOT, GUITHREADINFO, GWL_EXSTYLE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
@@ -62,8 +65,57 @@ mod imp {
         if unsafe { GetGUIThreadInfo(tid, &mut gti) } != 0 && !gti.hwndFocus.is_null() {
             gti.hwndFocus as usize
         } else {
-            window
+            text_child(window).unwrap_or(window)
         }
+    }
+
+    fn class_name(hwnd: usize) -> String {
+        let mut buf = [0u16; 128];
+        let n = unsafe { GetClassNameW(h(hwnd), buf.as_mut_ptr(), buf.len() as i32) };
+        String::from_utf16_lossy(&buf[..n.max(0) as usize])
+    }
+
+    /// The text box inside a window we never saw focused (Notepad, Word, plain
+    /// edit controls), for when the app won't tell us which control has focus.
+    fn text_child(window: usize) -> Option<usize> {
+        const KNOWN: [&str; 5] = ["RichEditD2DPT", "RICHEDIT50W", "Edit", "_WwG", "Scintilla"];
+        unsafe extern "system" fn visit(child: HWND, found: LPARAM) -> BOOL {
+            let out = unsafe { &mut *(found as *mut usize) };
+            let class = class_name(child as usize);
+            if KNOWN.contains(&class.as_str()) || class.to_lowercase().contains("edit") {
+                *out = child as usize;
+                return 0;
+            }
+            1
+        }
+        let mut found: usize = 0;
+        unsafe { EnumChildWindows(h(window), Some(visit), &mut found as *mut usize as LPARAM) };
+        (found != 0).then_some(found)
+    }
+
+    /// Lock onto the first visible window whose title contains `needle`.
+    pub fn find_window(needle: &str) -> Option<LockTarget> {
+        struct Search {
+            needle: String,
+            hit: usize,
+        }
+        unsafe extern "system" fn visit(w: HWND, data: LPARAM) -> BOOL {
+            let s = unsafe { &mut *(data as *mut Search) };
+            if unsafe { IsWindowVisible(w) } != 0
+                && window_title(w as usize).to_lowercase().contains(&s.needle)
+            {
+                s.hit = w as usize;
+                return 0;
+            }
+            1
+        }
+        let mut s = Search { needle: needle.to_lowercase(), hit: 0 };
+        unsafe { EnumWindows(Some(visit), &mut s as *mut Search as LPARAM) };
+        (s.hit != 0).then(|| LockTarget {
+            window: s.hit,
+            focus: focus_of(s.hit),
+            title: window_title(s.hit),
+        })
     }
 
     /// False once the locked window is gone. If only the inner control was
@@ -86,19 +138,21 @@ mod imp {
         }
     }
 
-    fn post_key(hwnd: usize, vk: u16, scan: u32, ch: u16) -> Result<(), String> {
+    /// Enter and Tab go in as a key press. The app's own message loop turns
+    /// the key-down into the matching character, so posting WM_CHAR as well
+    /// would type it twice.
+    fn post_key(hwnd: usize, vk: u16, scan: u32) -> Result<(), String> {
         let down = (1 | (scan << 16)) as isize;
         let up = (1 | (scan << 16) | 0xC000_0000) as i32 as isize;
         post(hwnd, WM_KEYDOWN, vk as usize, down)?;
-        post(hwnd, WM_CHAR, ch as usize, down)?;
         post(hwnd, WM_KEYUP, vk as usize, up)
     }
 
     pub fn post_char(t: &LockTarget, c: char) -> Result<(), String> {
         match c {
             '\r' => Ok(()),
-            '\n' => post_key(t.focus, VK_RETURN, 0x1C, 13),
-            '\t' => post_key(t.focus, VK_TAB, 0x0F, 9),
+            '\n' => post_key(t.focus, VK_RETURN, 0x1C),
+            '\t' => post_key(t.focus, VK_TAB, 0x0F),
             _ => {
                 let mut units = [0u16; 2];
                 for u in c.encode_utf16(&mut units) {
@@ -161,6 +215,9 @@ mod imp {
     }
     pub fn refresh(_t: &mut LockTarget) -> bool {
         false
+    }
+    pub fn find_window(_needle: &str) -> Option<LockTarget> {
+        None
     }
     pub fn post_char(_t: &LockTarget, _c: char) -> Result<(), String> {
         Err("locking to a window is Windows-only".into())

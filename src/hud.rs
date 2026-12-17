@@ -1,13 +1,13 @@
-//! The overlay: a small always-on-top window you can reshape, resize and fade.
+//! The overlay: a small always-on-top glass panel you can reshape, resize and fade.
 
 use crate::engine::{Shared, Status, MAX_WPM, MIN_WPM};
+use crate::hotkeys::{self, Action, Bindings, Hotkeys};
 use crate::target::{self, LockTarget, CAN_LOCK};
+use crate::theme::{self, Outline, BLUE, BLUE_DARK, TEXT, TEXT_MUTED, WARN};
 use eframe::egui::{
     self, text::LayoutJob, Align, Align2, Color32, FontId, Layout, Pos2, Rect, RichText, Sense,
     Stroke, TextFormat, TextStyle, UiBuilder, Vec2, ViewportCommand,
 };
-use global_hotkey::hotkey::{Code, HotKey, Modifiers};
-use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use serde::{Deserialize, Serialize};
 use std::f32::consts::{FRAC_PI_2, TAU};
 use std::sync::atomic::Ordering::Relaxed;
@@ -15,9 +15,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const PREFS_KEY: &str = "scribe-prefs";
-const SETTINGS_SIZE: [f32; 2] = [370.0, 560.0];
-const ACCENT: Color32 = Color32::from_rgb(92, 170, 255);
-const BG: [u8; 3] = [18, 20, 27];
+const SETTINGS_SIZE: [f32; 2] = [390.0, 600.0];
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Shape {
@@ -49,12 +47,14 @@ pub struct Prefs {
     pub circle_size: f32,
     pub opacity: f32,
     pub solid_on_hover: bool,
+    pub glass_blur: bool,
     pub text_scale: f32,
     pub no_steal_focus: bool,
     pub wpm: u32,
     pub jitter: u32,
     pub punct_pause: u32,
     pub countdown: u32,
+    pub hotkeys: Bindings,
     pub text: String,
 }
 
@@ -62,38 +62,42 @@ impl Default for Prefs {
     fn default() -> Self {
         Prefs {
             shape: Shape::Rounded,
-            radius: 14.0,
-            panel_size: [360.0, 400.0],
-            pill_size: [430.0, 48.0],
-            circle_size: 130.0,
-            opacity: 0.92,
+            radius: 20.0,
+            panel_size: [370.0, 420.0],
+            pill_size: [460.0, 50.0],
+            circle_size: 140.0,
+            opacity: 0.55,
             solid_on_hover: true,
+            glass_blur: true,
             text_scale: 1.0,
             no_steal_focus: true,
             wpm: 60,
             jitter: 35,
             punct_pause: 250,
             countdown: 2,
+            hotkeys: Bindings::new(),
             text: String::new(),
         }
     }
-}
-
-enum Cmd {
-    ToggleHidden,
 }
 
 pub struct Hud {
     prefs: Prefs,
     shared: Arc<Shared>,
     hwnd: usize,
-    _hotkeys: Option<GlobalHotKeyManager>,
-    cmds: Arc<Mutex<Vec<Cmd>>>,
+    hotkeys: Hotkeys,
+    hotkey_events: Arc<Mutex<Vec<hotkeys::Event>>>,
+    hotkey_problems: Vec<String>,
+    /// Which hotkey is being recorded, if any.
+    recording: Option<Action>,
+    record_error: String,
     hidden: bool,
     editing: bool,
     show_settings: bool,
     last_size: Vec2,
     size_set_at: Instant,
+    region_key: (Outline, i32, i32, i32),
+    blur_on: bool,
     lock_wait_until: Option<Instant>,
     base_text: Vec<(TextStyle, f32)>,
     applied_scale: f32,
@@ -105,7 +109,7 @@ pub fn run() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Scribe")
-            .with_inner_size([360.0, 400.0])
+            .with_inner_size([370.0, 420.0])
             .with_min_inner_size([60.0, 30.0])
             .with_decorations(false)
             .with_transparent(true)
@@ -138,6 +142,9 @@ impl Hud {
             .and_then(|s| eframe::get_value(s, PREFS_KEY))
             .unwrap_or_default();
 
+        theme::install_fonts(&cc.egui_ctx);
+        theme::apply_visuals(&cc.egui_ctx);
+
         let shared = Arc::new(Shared::default());
         shared.wpm.store(prefs.wpm, Relaxed);
         shared.jitter.store(prefs.jitter, Relaxed);
@@ -154,8 +161,11 @@ impl Hud {
             shared.set_repaint(move || ctx.request_repaint());
         }
 
-        let cmds = Arc::new(Mutex::new(Vec::new()));
-        let hotkeys = install_hotkeys(&shared, &cmds, &ctx);
+        let hotkey_events = Arc::new(Mutex::new(Vec::new()));
+        let mut hotkeys = Hotkeys::new(&shared, &hotkey_events, &ctx);
+        let hotkey_problems = hotkeys.apply(&prefs.hotkeys);
+
+        let blur_on = prefs.glass_blur && theme::set_backdrop_blur(hwnd, true).is_ok();
 
         let base_text = egui::Style::default()
             .text_styles
@@ -167,13 +177,18 @@ impl Hud {
             prefs,
             shared,
             hwnd,
-            _hotkeys: hotkeys,
-            cmds,
+            hotkeys,
+            hotkey_events,
+            hotkey_problems,
+            recording: None,
+            record_error: String::new(),
             hidden: false,
             editing: false,
             show_settings: false,
             last_size: Vec2::ZERO,
             size_set_at: Instant::now(),
+            region_key: (Outline::Ellipse, 0, 0, 0),
+            blur_on,
             lock_wait_until: None,
             base_text,
             applied_scale: 0.0,
@@ -188,6 +203,10 @@ impl Hud {
 
     fn locked(&self) -> Option<LockTarget> {
         self.shared.lock.lock().unwrap().clone()
+    }
+
+    fn keys(&self, a: Action) -> String {
+        hotkeys::pretty(&hotkeys::binding(&self.prefs.hotkeys, a))
     }
 
     fn start_or_toggle(&mut self) {
@@ -230,21 +249,76 @@ impl Hud {
         }
     }
 
-    fn set_editing(&mut self, on: bool, ctx: Option<&egui::Context>) {
-        self.editing = on;
-        target::set_no_activate(self.hwnd, !on && self.prefs.no_steal_focus);
-        if on {
+    /// Text editing and hotkey recording need real keyboard focus.
+    fn want_keyboard(&self) -> bool {
+        self.editing || self.recording.is_some()
+    }
+
+    fn refresh_focus_mode(&self, ctx: Option<&egui::Context>) {
+        let kb = self.want_keyboard();
+        target::set_no_activate(self.hwnd, !kb && self.prefs.no_steal_focus);
+        if kb {
             if let Some(ctx) = ctx {
                 ctx.send_viewport_cmd(ViewportCommand::Focus);
             }
         }
     }
 
+    fn set_editing(&mut self, on: bool, ctx: Option<&egui::Context>) {
+        self.editing = on;
+        self.refresh_focus_mode(ctx);
+    }
+
+    fn start_recording(&mut self, a: Action, ctx: &egui::Context) {
+        self.recording = Some(a);
+        self.record_error.clear();
+        // Free every combo so the keys reach us instead of firing actions.
+        self.hotkeys.suspend();
+        self.refresh_focus_mode(Some(ctx));
+    }
+
+    fn finish_recording(&mut self, new: Option<(Action, String)>) {
+        if let Some((a, keys)) = new {
+            self.prefs.hotkeys.insert(a.id().to_string(), keys);
+        }
+        self.recording = None;
+        self.hotkey_problems = self.hotkeys.apply(&self.prefs.hotkeys);
+        self.refresh_focus_mode(None);
+    }
+
+    fn record_keys(&mut self, ctx: &egui::Context) {
+        let Some(action) = self.recording else { return };
+        let presses: Vec<(egui::Key, egui::Modifiers)> = ctx.input(|i| {
+            i.events
+                .iter()
+                .filter_map(|e| match e {
+                    egui::Event::Key { key, pressed: true, modifiers, repeat: false, .. } => {
+                        Some((*key, *modifiers))
+                    }
+                    _ => None,
+                })
+                .collect()
+        });
+        for (key, m) in presses {
+            if key == egui::Key::Escape && !m.any() {
+                self.finish_recording(None);
+                return;
+            }
+            match hotkeys::from_press(key, m) {
+                Ok(keys) => {
+                    self.finish_recording(Some((action, keys)));
+                    return;
+                }
+                Err(e) => self.record_error = e,
+            }
+        }
+    }
+
     fn housekeeping(&mut self, ctx: &egui::Context) {
-        let cmds: Vec<Cmd> = std::mem::take(&mut *self.cmds.lock().unwrap());
-        for c in cmds {
-            match c {
-                Cmd::ToggleHidden => {
+        let events: Vec<hotkeys::Event> = std::mem::take(&mut *self.hotkey_events.lock().unwrap());
+        for e in events {
+            match e {
+                hotkeys::Event::ToggleHidden => {
                     self.hidden = !self.hidden;
                     ctx.send_viewport_cmd(ViewportCommand::Visible(!self.hidden));
                 }
@@ -260,6 +334,17 @@ impl Hud {
                 self.shared.set_message("Lock cancelled: no other window was clicked.");
             } else {
                 ctx.request_repaint_after(Duration::from_millis(100));
+            }
+        }
+        let want_blur = self.prefs.glass_blur;
+        if want_blur != self.blur_on {
+            let ok = theme::set_backdrop_blur(self.hwnd, want_blur).is_ok();
+            self.blur_on = want_blur && ok;
+            if want_blur && !ok {
+                self.prefs.glass_blur = false;
+                if cfg!(windows) {
+                    self.shared.set_message("Background blur isn't available on this system.");
+                }
             }
         }
     }
@@ -285,6 +370,15 @@ impl Hud {
             Shape::Rounded
         } else {
             self.prefs.shape
+        }
+    }
+
+    fn outline_kind(&self, rect: Rect) -> Outline {
+        match self.current_shape() {
+            Shape::Rectangle => Outline::Rect { radius: 0.0 },
+            Shape::Rounded => Outline::Rect { radius: self.prefs.radius },
+            Shape::Pill => Outline::Rect { radius: rect.height() / 2.0 },
+            Shape::Circle => Outline::Ellipse,
         }
     }
 
@@ -328,13 +422,31 @@ impl Hud {
         }
     }
 
+    /// Clip the real window to the drawn shape (Windows), so the blur and
+    /// mouse clicks stop at the glass edge.
+    fn sync_region(&mut self, ctx: &egui::Context, rect: Rect) {
+        let ppp = ctx.pixels_per_point();
+        let kind = self.outline_kind(rect);
+        let w = (rect.width() * ppp).round() as i32;
+        let h = (rect.height() * ppp).round() as i32;
+        let r = match kind {
+            Outline::Rect { radius } => (radius * ppp).round() as i32,
+            Outline::Ellipse => 0,
+        };
+        let key = (kind, w, h, r);
+        if key != self.region_key {
+            theme::native::set_shape(self.hwnd, kind, w, h, r);
+            self.region_key = key;
+        }
+    }
+
     // ------------------------------------------------------------------ UI bits
 
     fn status_text(&self) -> (String, Color32) {
         let s = &self.shared;
         let msg = s.message.lock().unwrap().clone();
         if !msg.is_empty() {
-            return (msg, Color32::from_rgb(255, 170, 90));
+            return (msg, WARN);
         }
         let done = s.done.load(Relaxed);
         let total = s.total.load(Relaxed);
@@ -344,7 +456,7 @@ impl Hud {
                 if n == 0 {
                     "Copy some text, then hit Paste".into()
                 } else {
-                    format!("{n} characters ready · F8 to start")
+                    format!("{n} characters ready · {} to start", self.keys(Action::StartPause))
                 }
             }
             Status::Countdown => format!("Starting in {}…", s.countdown_left.load(Relaxed)),
@@ -355,7 +467,7 @@ impl Hud {
             Status::Stopped => format!("Stopped at {done} / {total}"),
             Status::Failed => "Failed".into(),
         };
-        (t, Color32::from_gray(190))
+        (t, TEXT_MUTED)
     }
 
     fn progress(&self) -> f32 {
@@ -368,21 +480,21 @@ impl Hud {
     }
 
     fn play_label(&self) -> &'static str {
-        if !self.running() {
-            "▶"
-        } else if self.shared.paused.load(Relaxed) {
-            "▶"
-        } else {
+        if self.running() && !self.shared.paused.load(Relaxed) {
             "⏸"
+        } else {
+            "▶"
         }
     }
 
     fn speed_buttons(&mut self, ui: &mut egui::Ui) {
-        if ui.small_button("−").on_hover_text("Slower (Ctrl+Shift+Down)").clicked() {
+        let slower = format!("Slower ({})", self.keys(Action::Slower));
+        let faster = format!("Faster ({})", self.keys(Action::Faster));
+        if ui.small_button("−").on_hover_text(slower).clicked() {
             self.shared.nudge_wpm(-5);
         }
-        ui.label(RichText::new(format!("{} wpm", self.shared.wpm.load(Relaxed))).monospace());
-        if ui.small_button("+").on_hover_text("Faster (Ctrl+Shift+Up)").clicked() {
+        ui.label(RichText::new(format!("{} wpm", self.shared.wpm.load(Relaxed))).monospace().color(TEXT));
+        if ui.small_button("+").on_hover_text(faster).clicked() {
             self.shared.nudge_wpm(5);
         }
     }
@@ -398,12 +510,13 @@ impl Hud {
             (Some(_), false) => "🔒 Unlock".to_string(),
             (None, false) => "🔓 Lock to window".to_string(),
         };
+        let key = self.keys(Action::Lock);
         let tip = match &locked {
             Some(t) => format!(
-                "Locked to \"{}\". Scribe keeps typing there even when another window is in front. Click to unlock (Ctrl+Shift+L).",
+                "Locked to \"{}\". Scribe keeps typing there even when another window is in front. Click to unlock ({key}).",
                 t.title
             ),
-            None => "Lock to the window you're in now, so typing carries on in the background while you use other apps (Ctrl+Shift+L).".into(),
+            None => format!("Lock to the window you're in now, so typing carries on in the background while you use other apps ({key})."),
         };
         let b = ui.add_enabled(!self.running(), egui::Button::new(label).selected(locked.is_some()));
         if b.on_hover_text(tip).clicked() {
@@ -416,11 +529,18 @@ impl Hud {
             self.paste();
             ui.close();
         }
-        if ui.button(if self.running() { "⏯ Pause / resume (F8)" } else { "▶ Start (F8)" }).clicked() {
+        let start_key = self.keys(Action::StartPause);
+        let label = if self.running() {
+            format!("⏯ Pause / resume ({start_key})")
+        } else {
+            format!("▶ Start ({start_key})")
+        };
+        if ui.button(label).clicked() {
             self.start_or_toggle();
             ui.close();
         }
-        if ui.add_enabled(self.running(), egui::Button::new("⏹ Stop (F9)")).clicked() {
+        let stop = format!("⏹ Stop ({})", self.keys(Action::Stop));
+        if ui.add_enabled(self.running(), egui::Button::new(stop)).clicked() {
             self.shared.stop();
             ui.close();
         }
@@ -439,13 +559,19 @@ impl Hud {
                 }
             }
         });
-        ui.add(egui::Slider::new(&mut self.prefs.opacity, 0.15..=1.0).text("Opacity").show_value(false));
+        ui.add(
+            egui::Slider::new(&mut self.prefs.opacity, 0.15..=1.0)
+                .text("Opacity")
+                .show_value(false)
+                .trailing_fill(true),
+        );
         if ui.button("⚙ Settings…").clicked() {
             self.show_settings = true;
             ui.close();
         }
-        if ui.button("Hide (Ctrl+Shift+H brings it back)").clicked() {
-            self.cmds.lock().unwrap().push(Cmd::ToggleHidden);
+        let hide = format!("Hide ({} brings it back)", self.keys(Action::Hide));
+        if ui.button(hide).clicked() {
+            self.hotkey_events.lock().unwrap().push(hotkeys::Event::ToggleHidden);
             ui.close();
         }
         ui.separator();
@@ -459,15 +585,15 @@ impl Hud {
         // Header
         ui.horizontal(|ui| {
             if let Some(logo) = &self.logo {
-                let h = ui.text_style_height(&TextStyle::Body) * 1.3;
+                let h = ui.text_style_height(&TextStyle::Body) * 1.35;
                 ui.add(egui::Image::new((logo.id(), Vec2::splat(h))));
             }
-            ui.label(RichText::new("Scribe").strong().color(ACCENT));
+            ui.label(RichText::new("Scribe").strong().size(ui.text_style_height(&TextStyle::Body) * 1.1).color(TEXT));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui.small_button("×").on_hover_text("Quit").clicked() {
                     ctx.send_viewport_cmd(ViewportCommand::Close);
                 }
-                if ui.small_button("⚙").on_hover_text("Size, shape, opacity…").clicked() {
+                if ui.small_button("⚙").on_hover_text("Size, shape, glass, hotkeys…").clicked() {
                     self.show_settings = true;
                 }
                 if ui.small_button("🔄").on_hover_text("Cycle shape").clicked() {
@@ -479,11 +605,12 @@ impl Hud {
         ui.add_space(2.0);
 
         // Text
-        let text_h = (ui.available_height() - 150.0 * self.prefs.text_scale).max(30.0);
+        let text_h = (ui.available_height() - 182.0 * self.prefs.text_scale).max(30.0);
         egui::Frame::new()
-            .fill(Color32::from_black_alpha(90))
-            .corner_radius(6.0)
-            .inner_margin(6.0)
+            .fill(Color32::from_white_alpha(150))
+            .stroke(Stroke::new(1.0, Color32::from_black_alpha(18)))
+            .corner_radius(12.0)
+            .inner_margin(8.0)
             .show(ui, |ui| {
                 egui::ScrollArea::vertical()
                     .max_height(text_h)
@@ -498,7 +625,7 @@ impl Hud {
                                     .hint_text("Paste or type here"),
                             );
                         } else if self.prefs.text.is_empty() {
-                            ui.weak("Copy text anywhere, then press 📋 Paste.");
+                            ui.label(RichText::new("Copy text anywhere, then press 📋 Paste.").color(TEXT_MUTED));
                         } else {
                             ui.label(self.preview_job(ui));
                         }
@@ -521,29 +648,30 @@ impl Hud {
 
         // Speed
         ui.horizontal(|ui| {
-            ui.label("Speed");
+            ui.label(RichText::new("Speed").color(TEXT));
             let mut wpm = self.shared.wpm.load(Relaxed);
-            if ui.small_button("−").clicked() {
+            if ui.small_button("−").on_hover_text(self.keys(Action::Slower)).clicked() {
                 self.shared.nudge_wpm(-5);
                 wpm = self.shared.wpm.load(Relaxed);
             }
             let r = ui.add(
                 egui::Slider::new(&mut wpm, MIN_WPM..=MAX_WPM)
                     .logarithmic(true)
+                    .trailing_fill(true)
                     .suffix(" wpm"),
             );
             if r.changed() {
                 self.shared.wpm.store(wpm, Relaxed);
             }
-            if ui.small_button("+").clicked() {
+            if ui.small_button("+").on_hover_text(self.keys(Action::Faster)).clicked() {
                 self.shared.nudge_wpm(5);
             }
         });
         ui.horizontal(|ui| {
-            ui.label("Human feel");
+            ui.label(RichText::new("Human feel").color(TEXT));
             let mut j = self.shared.jitter.load(Relaxed);
             if ui
-                .add(egui::Slider::new(&mut j, 0..=100).suffix("%"))
+                .add(egui::Slider::new(&mut j, 0..=100).suffix("%").trailing_fill(true))
                 .on_hover_text("0% = every key on an exact beat. Higher = uneven, like a person.")
                 .changed()
             {
@@ -558,10 +686,14 @@ impl Hud {
                 (true, true) => "▶ Resume",
                 (true, false) => "⏸ Pause",
             };
-            if ui.add(egui::Button::new(RichText::new(label).strong())).on_hover_text("F8").clicked() {
+            if ui.add(theme::primary(label)).on_hover_text(self.keys(Action::StartPause)).clicked() {
                 self.start_or_toggle();
             }
-            if ui.add_enabled(self.running(), egui::Button::new("⏹ Stop")).on_hover_text("F9").clicked() {
+            if ui
+                .add_enabled(self.running(), egui::Button::new("⏹ Stop"))
+                .on_hover_text(self.keys(Action::Stop))
+                .clicked()
+            {
                 self.shared.stop();
             }
             self.lock_button(ui, false);
@@ -571,10 +703,10 @@ impl Hud {
             Some(t) => format!("🔒 {}", if t.title.is_empty() { "(untitled window)".into() } else { t.title }),
             None => "Types into whichever window has focus".into(),
         };
-        ui.add(egui::Label::new(RichText::new(where_to).small().weak()).truncate());
+        ui.add(egui::Label::new(RichText::new(where_to).small().color(TEXT_MUTED)).truncate());
 
         let (status, color) = self.status_text();
-        ui.add(egui::ProgressBar::new(self.progress()).desired_height(6.0).fill(ACCENT));
+        ui.add(egui::ProgressBar::new(self.progress()).desired_height(5.0).fill(BLUE));
         ui.add(egui::Label::new(RichText::new(status).small().color(color)).truncate());
     }
 
@@ -594,18 +726,20 @@ impl Hud {
             .unwrap_or(self.prefs.text.len());
         let (a, b) = self.prefs.text.split_at(split);
         let mut job = LayoutJob::default();
-        job.append(a, 0.0, TextFormat::simple(font.clone(), ACCENT.gamma_multiply(0.7)));
-        job.append(b, 0.0, TextFormat::simple(font, Color32::from_gray(225)));
+        job.append(a, 0.0, TextFormat::simple(font.clone(), BLUE));
+        job.append(b, 0.0, TextFormat::simple(font, TEXT));
         job
     }
 
     fn pill_ui(&mut self, ui: &mut egui::Ui) {
         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
-            if ui.button(RichText::new(self.play_label()).strong()).on_hover_text("Start / pause (F8)").clicked() {
+            let tip = format!("Start / pause ({})", self.keys(Action::StartPause));
+            if ui.add(theme::primary(self.play_label())).on_hover_text(tip).clicked() {
                 self.start_or_toggle();
             }
-            if ui.add_enabled(self.running(), egui::Button::new("⏹")).on_hover_text("Stop (F9)").clicked() {
+            let stop = format!("Stop ({})", self.keys(Action::Stop));
+            if ui.add_enabled(self.running(), egui::Button::new("⏹")).on_hover_text(stop).clicked() {
                 self.shared.stop();
             }
             if ui.button("📋").on_hover_text("Paste from clipboard").clicked() {
@@ -618,12 +752,8 @@ impl Hud {
                     self.show_settings = true;
                 }
                 let (status, _) = self.status_text();
-                ui.add(
-                    egui::ProgressBar::new(self.progress())
-                        .desired_height(6.0)
-                        .fill(ACCENT),
-                )
-                .on_hover_text(status);
+                ui.add(egui::ProgressBar::new(self.progress()).desired_height(5.0).fill(BLUE))
+                    .on_hover_text(status);
             });
         });
     }
@@ -634,15 +764,17 @@ impl Hud {
         let painter = ui.painter().clone();
 
         // Progress ring
-        painter.circle_stroke(c, r - 5.0, Stroke::new(4.0, Color32::from_white_alpha(25)));
-        arc(&painter, c, r - 5.0, self.progress(), Stroke::new(4.0, ACCENT));
+        painter.circle_stroke(c, r - 7.0, Stroke::new(4.0, Color32::from_black_alpha(22)));
+        arc(&painter, c, r - 7.0, self.progress(), Stroke::new(4.0, BLUE));
 
         // Play / pause
-        let br = r * 0.42;
+        let br = r * 0.40;
         let btn = Rect::from_center_size(c - Vec2::new(0.0, r * 0.08), Vec2::splat(br * 2.0));
         let resp = ui.interact(btn, ui.scope_id().with("play"), Sense::click());
-        let fill = if resp.hovered() { ACCENT } else { ACCENT.gamma_multiply(0.8) };
+        let fill = if resp.hovered() { BLUE_DARK } else { BLUE };
+        painter.circle_filled(btn.center() + Vec2::new(0.0, 1.5), br, Color32::from_black_alpha(25));
         painter.circle_filled(btn.center(), br, fill);
+        painter.circle_stroke(btn.center(), br - 1.0, Stroke::new(1.0, Color32::from_white_alpha(90)));
         painter.text(
             btn.center(),
             Align2::CENTER_CENTER,
@@ -660,15 +792,15 @@ impl Hud {
             Align2::CENTER_CENTER,
             format!("{} wpm", self.shared.wpm.load(Relaxed)),
             FontId::monospace((r * 0.16).max(9.0)),
-            Color32::from_gray(210),
+            TEXT,
         );
         if self.locked().is_some() {
             painter.text(
-                Pos2::new(c.x, c.y - r * 0.68),
+                Pos2::new(c.x, c.y - r * 0.66),
                 Align2::CENTER_CENTER,
                 "🔒",
                 FontId::proportional((r * 0.16).max(9.0)),
-                Color32::from_gray(210),
+                TEXT,
             );
         }
 
@@ -687,17 +819,22 @@ impl Hud {
     }
 
     fn settings_ui(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
         ui.horizontal(|ui| {
-            ui.label(RichText::new("⚙ Settings").strong().color(ACCENT));
+            ui.label(RichText::new("Settings").strong().size(ui.text_style_height(&TextStyle::Body) * 1.15).color(TEXT));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.button("Done").clicked() {
+                if ui.add(theme::primary("Done")).clicked() {
+                    if self.recording.is_some() {
+                        self.finish_recording(None);
+                    }
                     self.show_settings = false;
                 }
             });
         });
-        ui.separator();
+        ui.add_space(4.0);
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            egui::Grid::new("settings").num_columns(2).spacing([10.0, 8.0]).show(ui, |ui| {
+            section(ui, "Look");
+            egui::Grid::new("look").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
                 ui.label("Shape");
                 ui.horizontal_wrapped(|ui| {
                     for s in Shape::ALL {
@@ -711,67 +848,81 @@ impl Hud {
                     Shape::Rectangle | Shape::Rounded => {
                         if p.shape == Shape::Rounded {
                             ui.label("Corner radius");
-                            ui.add(egui::Slider::new(&mut p.radius, 2.0..=40.0).suffix(" px"));
+                            ui.add(egui::Slider::new(&mut p.radius, 4.0..=48.0).suffix(" px").trailing_fill(true));
                             ui.end_row();
                         }
                         ui.label("Width");
-                        ui.add(egui::Slider::new(&mut p.panel_size[0], 260.0..=1000.0).suffix(" px"));
+                        ui.add(egui::Slider::new(&mut p.panel_size[0], 260.0..=1000.0).suffix(" px").trailing_fill(true));
                         ui.end_row();
                         ui.label("Height");
-                        ui.add(egui::Slider::new(&mut p.panel_size[1], 260.0..=1000.0).suffix(" px"));
+                        ui.add(egui::Slider::new(&mut p.panel_size[1], 260.0..=1000.0).suffix(" px").trailing_fill(true));
                         ui.end_row();
                     }
                     Shape::Pill => {
                         ui.label("Width");
-                        ui.add(egui::Slider::new(&mut p.pill_size[0], 260.0..=900.0).suffix(" px"));
+                        ui.add(egui::Slider::new(&mut p.pill_size[0], 280.0..=900.0).suffix(" px").trailing_fill(true));
                         ui.end_row();
                         ui.label("Height");
-                        ui.add(egui::Slider::new(&mut p.pill_size[1], 34.0..=90.0).suffix(" px"));
+                        ui.add(egui::Slider::new(&mut p.pill_size[1], 36.0..=90.0).suffix(" px").trailing_fill(true));
                         ui.end_row();
                     }
                     Shape::Circle => {
                         ui.label("Diameter");
-                        ui.add(egui::Slider::new(&mut p.circle_size, 70.0..=320.0).suffix(" px"));
+                        ui.add(egui::Slider::new(&mut p.circle_size, 80.0..=320.0).suffix(" px").trailing_fill(true));
                         ui.end_row();
                     }
                 }
 
                 ui.label("Opacity");
-                ui.add(egui::Slider::new(&mut p.opacity, 0.15..=1.0).custom_formatter(|v, _| format!("{:.0}%", v * 100.0)));
+                ui.add(
+                    egui::Slider::new(&mut p.opacity, 0.15..=1.0)
+                        .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
+                        .trailing_fill(true),
+                );
                 ui.end_row();
-                ui.label("");
-                ui.checkbox(&mut p.solid_on_hover, "Go solid when the mouse is over it");
+                ui.label("Glass");
+                ui.vertical(|ui| {
+                    ui.checkbox(&mut p.glass_blur, "Blur what's behind the HUD")
+                        .on_hover_text("Windows 10 and 11 only.");
+                    ui.checkbox(&mut p.solid_on_hover, "Go solid when the mouse is over it");
+                });
                 ui.end_row();
                 ui.label("Text size");
-                ui.add(egui::Slider::new(&mut p.text_scale, 0.7..=1.8).custom_formatter(|v, _| format!("{:.0}%", v * 100.0)));
+                ui.add(
+                    egui::Slider::new(&mut p.text_scale, 0.7..=1.8)
+                        .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
+                        .trailing_fill(true),
+                );
                 ui.end_row();
+            });
 
-                ui.separator();
-                ui.separator();
-                ui.end_row();
-
+            section(ui, "Typing");
+            egui::Grid::new("typing").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
                 let s = &self.shared;
                 let mut wpm = s.wpm.load(Relaxed);
                 ui.label("Speed");
-                if ui.add(egui::Slider::new(&mut wpm, MIN_WPM..=MAX_WPM).logarithmic(true).suffix(" wpm")).changed() {
+                if ui
+                    .add(egui::Slider::new(&mut wpm, MIN_WPM..=MAX_WPM).logarithmic(true).suffix(" wpm").trailing_fill(true))
+                    .changed()
+                {
                     s.wpm.store(wpm, Relaxed);
                 }
                 ui.end_row();
                 let mut j = s.jitter.load(Relaxed);
                 ui.label("Human feel");
-                if ui.add(egui::Slider::new(&mut j, 0..=100).suffix("%")).changed() {
+                if ui.add(egui::Slider::new(&mut j, 0..=100).suffix("%").trailing_fill(true)).changed() {
                     s.jitter.store(j, Relaxed);
                 }
                 ui.end_row();
                 let mut pp = s.punct_pause.load(Relaxed);
                 ui.label("Pause after . ! ?");
-                if ui.add(egui::Slider::new(&mut pp, 0..=1500).suffix(" ms")).changed() {
+                if ui.add(egui::Slider::new(&mut pp, 0..=1500).suffix(" ms").trailing_fill(true)).changed() {
                     s.punct_pause.store(pp, Relaxed);
                 }
                 ui.end_row();
                 let mut cd = s.countdown.load(Relaxed);
                 ui.label("Countdown");
-                if ui.add(egui::Slider::new(&mut cd, 0..=10).suffix(" s")).changed() {
+                if ui.add(egui::Slider::new(&mut cd, 0..=10).suffix(" s").trailing_fill(true)).changed() {
                     s.countdown.store(cd, Relaxed);
                 }
                 ui.end_row();
@@ -784,35 +935,66 @@ impl Hud {
                     .changed()
                 {
                     self.prefs.no_steal_focus = nsf;
-                    target::set_no_activate(self.hwnd, nsf && !self.editing);
+                    self.refresh_focus_mode(None);
                 }
                 ui.end_row();
             });
 
-            ui.add_space(8.0);
-            ui.label(RichText::new("Hotkeys (work from any app)").strong());
-            for (k, v) in [
-                ("F8", "Start / pause / resume"),
-                ("F9", "Stop"),
-                ("Ctrl+Shift+↑ / ↓", "Faster / slower (5 wpm)"),
-                ("Ctrl+Shift+L", "Lock / unlock to the window in front"),
-                ("Ctrl+Shift+H", "Hide / show the HUD"),
-            ] {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(k).monospace().color(ACCENT));
-                    ui.label(v);
-                });
+            section(ui, "Hotkeys");
+            ui.label(RichText::new("They work from any app. Click one, then press the new keys. Esc cancels.").small().color(TEXT_MUTED));
+            ui.add_space(4.0);
+            egui::Grid::new("hotkeys").num_columns(3).spacing([10.0, 6.0]).show(ui, |ui| {
+                for a in Action::ALL {
+                    ui.label(a.label());
+                    let recording = self.recording == Some(a);
+                    let text = if recording { "Press keys…".to_string() } else { self.keys(a) };
+                    let btn = if recording {
+                        theme::primary(&text)
+                    } else {
+                        egui::Button::new(RichText::new(text).monospace().color(BLUE_DARK))
+                    };
+                    if ui.add(btn.min_size(Vec2::new(140.0, 0.0))).clicked() {
+                        if recording {
+                            self.finish_recording(None);
+                        } else {
+                            self.start_recording(a, &ctx);
+                        }
+                    }
+                    let is_default = hotkeys::binding(&self.prefs.hotkeys, a) == a.default_keys();
+                    if ui
+                        .add_enabled(!is_default && self.recording.is_none(), egui::Button::new("↺").small())
+                        .on_hover_text(format!("Back to {}", hotkeys::pretty(a.default_keys())))
+                        .clicked()
+                    {
+                        self.prefs.hotkeys.remove(a.id());
+                        self.hotkey_problems = self.hotkeys.apply(&self.prefs.hotkeys);
+                    }
+                    ui.end_row();
+                }
+            });
+            if !self.record_error.is_empty() && self.recording.is_some() {
+                ui.label(RichText::new(&self.record_error).small().color(WARN));
             }
-            ui.add_space(6.0);
+            for p in &self.hotkey_problems {
+                ui.label(RichText::new(format!("⚠ {p}")).small().color(WARN));
+            }
+
+            ui.add_space(10.0);
             if ui.button("Quit Scribe").clicked() {
-                ui.ctx().send_viewport_cmd(ViewportCommand::Close);
+                ctx.send_viewport_cmd(ViewportCommand::Close);
             }
         });
     }
 }
 
+fn section(ui: &mut egui::Ui, title: &str) {
+    ui.add_space(6.0);
+    ui.label(RichText::new(title).strong().color(BLUE_DARK));
+    ui.add_space(2.0);
+}
+
 fn load_logo(ctx: &egui::Context) -> Option<egui::TextureHandle> {
-    let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/scribe-light.png")).ok()?;
+    let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/scribe-64.png")).ok()?;
     let img = egui::ColorImage::from_rgba_unmultiplied(
         [icon.width as usize, icon.height as usize],
         &icon.rgba,
@@ -835,79 +1017,6 @@ fn arc(painter: &egui::Painter, c: Pos2, r: f32, frac: f32, stroke: Stroke) {
     painter.add(egui::Shape::line(pts, stroke));
 }
 
-fn install_hotkeys(
-    shared: &Arc<Shared>,
-    cmds: &Arc<Mutex<Vec<Cmd>>>,
-    ctx: &egui::Context,
-) -> Option<GlobalHotKeyManager> {
-    let manager = match GlobalHotKeyManager::new() {
-        Ok(m) => m,
-        Err(e) => {
-            shared.set_message(format!("Hotkeys unavailable: {e}"));
-            return None;
-        }
-    };
-    let cs = Some(Modifiers::CONTROL | Modifiers::SHIFT);
-    let start = HotKey::new(None, Code::F8);
-    let stop = HotKey::new(None, Code::F9);
-    let faster = HotKey::new(cs, Code::ArrowUp);
-    let slower = HotKey::new(cs, Code::ArrowDown);
-    let lock = HotKey::new(cs, Code::KeyL);
-    let hide = HotKey::new(cs, Code::KeyH);
-
-    let mut failed = Vec::new();
-    for (name, hk) in [
-        ("F8", start),
-        ("F9", stop),
-        ("Ctrl+Shift+Up", faster),
-        ("Ctrl+Shift+Down", slower),
-        ("Ctrl+Shift+L", lock),
-        ("Ctrl+Shift+H", hide),
-    ] {
-        if manager.register(hk).is_err() {
-            failed.push(name);
-        }
-    }
-    if !failed.is_empty() {
-        shared.set_message(format!("Another app already uses: {}", failed.join(", ")));
-    }
-
-    let (shared, cmds, ctx) = (Arc::clone(shared), Arc::clone(cmds), ctx.clone());
-    GlobalHotKeyEvent::set_event_handler(Some(move |ev: GlobalHotKeyEvent| {
-        if ev.state != HotKeyState::Pressed {
-            return;
-        }
-        let id = ev.id;
-        if id == start.id() {
-            if !shared.running.load(Relaxed) {
-                // The HUD keeps its own copy of the text; ask it to hand it over.
-                shared.start_requested.store(true, Relaxed);
-            } else {
-                shared.toggle();
-            }
-        } else if id == stop.id() {
-            shared.stop();
-        } else if id == faster.id() {
-            shared.nudge_wpm(5);
-        } else if id == slower.id() {
-            shared.nudge_wpm(-5);
-        } else if id == lock.id() {
-            if !shared.running.load(Relaxed) {
-                let mut l = shared.lock.lock().unwrap();
-                if l.is_some() {
-                    *l = None;
-                } else {
-                    *l = target::capture_foreground(shared.own_window.load(Relaxed));
-                }
-            }
-        } else if id == hide.id() {
-            cmds.lock().unwrap().push(Cmd::ToggleHidden);
-        }
-        ctx.request_repaint();
-    }));
-    Some(manager)
-}
-
 impl eframe::App for Hud {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.housekeeping(ctx);
@@ -928,31 +1037,22 @@ impl eframe::App for Hud {
         let ctx = ui.ctx().clone();
         self.apply_text_scale(&ctx);
         self.sync_size(&ctx);
-
-        let hovered = ctx.input(|i| i.pointer.hover_pos().is_some());
-        let opacity = if self.prefs.solid_on_hover && hovered { 1.0 } else { self.prefs.opacity };
-        ui.set_opacity(opacity);
+        self.record_keys(&ctx);
 
         let rect = ui.max_rect();
-        let shape = self.current_shape();
-        let fill = Color32::from_rgba_unmultiplied(BG[0], BG[1], BG[2], 238);
-        let edge = Stroke::new(1.0, Color32::from_white_alpha(38));
-        let painter = ui.painter().clone();
-        match shape {
-            Shape::Circle => {
-                let r = rect.width().min(rect.height()) / 2.0 - 1.0;
-                painter.circle(rect.center(), r, fill, edge);
-            }
-            _ => {
-                let radius = match shape {
-                    Shape::Rectangle => 0.0,
-                    Shape::Rounded => self.prefs.radius,
-                    _ => rect.height() / 2.0,
-                };
-                let r = rect.shrink(0.5);
-                painter.rect(r, radius, fill, edge, egui::StrokeKind::Inside);
-            }
-        }
+        self.sync_region(&ctx, rect);
+
+        let hovered = ctx.input(|i| i.pointer.hover_pos().is_some());
+        let opacity = if (self.prefs.solid_on_hover && hovered) || self.show_settings {
+            1.0
+        } else {
+            self.prefs.opacity
+        };
+
+        let kind = self.outline_kind(rect);
+        theme::paint_glass(&ui.painter().clone(), rect, kind, opacity);
+        // Content fades less than the glass so text stays readable.
+        ui.set_opacity(0.45 + 0.55 * opacity);
 
         // Empty space: drag to move, right-click for the menu.
         let bg = ui.interact(rect, ui.scope_id().with("bg"), Sense::click_and_drag());
@@ -961,14 +1061,15 @@ impl eframe::App for Hud {
         }
         bg.context_menu(|ui| self.context_menu(ui));
 
-        match shape {
+        match self.current_shape() {
             Shape::Circle => self.circle_ui(ui, rect),
             Shape::Pill => {
-                let pad = Vec2::new((rect.height() * 0.35).max(10.0), 4.0);
+                let pad = Vec2::new((rect.height() * 0.3).max(10.0), 4.0);
                 ui.scope_builder(UiBuilder::new().max_rect(rect.shrink2(pad)), |ui| self.pill_ui(ui));
             }
             _ => {
-                let inner = rect.shrink(12.0);
+                let pad = 14.0 + (self.prefs.radius * 0.25).min(8.0);
+                let inner = rect.shrink(pad);
                 ui.scope_builder(UiBuilder::new().max_rect(inner), |ui| {
                     if self.show_settings {
                         self.settings_ui(ui);
@@ -977,7 +1078,7 @@ impl eframe::App for Hud {
                     }
                 });
                 if !self.show_settings {
-                    resize_grip(ui, rect);
+                    resize_grip(ui, rect, self.current_shape() == Shape::Rounded, self.prefs.radius);
                 }
             }
         }
@@ -996,9 +1097,12 @@ impl eframe::App for Hud {
     }
 }
 
-fn resize_grip(ui: &mut egui::Ui, rect: Rect) {
-    let size = 14.0;
-    let grip = Rect::from_min_max(rect.max - Vec2::splat(size), rect.max);
+fn resize_grip(ui: &mut egui::Ui, rect: Rect, rounded: bool, radius: f32) {
+    // Sit inside the curve on rounded corners.
+    let inset = if rounded { radius * 0.29 } else { 0.0 };
+    let corner = rect.max - Vec2::splat(inset + 3.0);
+    let size = 16.0;
+    let grip = Rect::from_min_max(corner - Vec2::splat(size), corner);
     let resp = ui
         .interact(grip, ui.scope_id().with("grip"), Sense::drag())
         .on_hover_cursor(egui::CursorIcon::ResizeNwSe);
@@ -1007,11 +1111,11 @@ fn resize_grip(ui: &mut egui::Ui, rect: Rect) {
             .send_viewport_cmd(ViewportCommand::BeginResize(egui::ResizeDirection::SouthEast));
     }
     let p = ui.painter();
-    let col = Color32::from_white_alpha(70);
+    let col = Color32::from_black_alpha(60);
     for k in [4.0, 8.0, 12.0] {
         p.line_segment(
-            [Pos2::new(rect.max.x - k, rect.max.y - 2.0), Pos2::new(rect.max.x - 2.0, rect.max.y - k)],
-            Stroke::new(1.0, col),
+            [Pos2::new(corner.x - k, corner.y), Pos2::new(corner.x, corner.y - k)],
+            Stroke::new(1.2, col),
         );
     }
 }

@@ -2,8 +2,10 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod engine;
+mod hotkeys;
 mod hud;
 mod target;
+mod theme;
 
 use clap::Parser;
 use engine::{Shared, Status};
@@ -26,6 +28,11 @@ struct Args {
     /// Type text piped in on stdin
     #[arg(long)]
     stdin: bool,
+
+    /// Lock onto the window whose title contains this text and type into it
+    /// in the background (Windows only)
+    #[arg(long, value_name = "TITLE")]
+    window: Option<String>,
 
     /// Words per minute (5 characters = 1 word)
     #[arg(short, long, default_value_t = 60)]
@@ -92,6 +99,19 @@ fn run_cli(args: &Args) -> i32 {
     shared.countdown.store(args.countdown, Relaxed);
     shared.punct_pause.store(args.punct_pause, Relaxed);
     *shared.text.lock().unwrap() = text;
+
+    if let Some(title) = &args.window {
+        match target::find_window(title) {
+            Some(t) => {
+                eprintln!("locked to \"{}\"", t.title);
+                *shared.lock.lock().unwrap() = Some(t);
+            }
+            None => {
+                eprintln!("scribe: no open window has \"{title}\" in its title");
+                return 1;
+            }
+        }
+    }
 
     {
         let s = Arc::clone(&shared);

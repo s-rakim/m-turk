@@ -6,12 +6,14 @@ Scribe types out text one key at a time, the way a person would, from a small ov
 
 It floats above your other windows and, by default, clicking it doesn't take focus away from the app you're typing into. Drag any empty part of it to move it. Right-click for the quick menu.
 
-- **Shapes:** rectangle, rounded (with an adjustable corner radius), pill (a slim one-line bar) and circle (a play button with a progress ring; scroll over it to change speed).
+It's a white and blue glass panel. On Windows, whatever is behind it gets blurred (Windows 11 22H2 and later use acrylic, Windows 10 uses a lighter blur), and the panel adds a glossy rim and a soft top highlight.
+
+- **Shapes:** rectangle, rounded (with an adjustable corner radius), pill (a slim one-line bar) and circle (a play button with a progress ring; scroll over it to change speed). The window itself is cut to the shape, so the corners really are gone and clicks there go to whatever is behind.
 - **Size:** drag the corner grip, or set exact width and height in Settings.
-- **Opacity:** 15% to 100%. With "Go solid when the mouse is over it" ticked, a faded HUD turns fully visible when you hover over it.
+- **Opacity:** 15% (barely-there glass) to 100% (frosted white). With "Go solid when the mouse is over it" ticked, it turns fully visible while you hover over it. You can also switch the background blur off.
 - **Text size:** 70% to 180%.
 
-Your text, settings and the HUD's position are saved when you close it.
+Your text, settings, hotkeys and the HUD's position are saved when you close it.
 
 ## Speed
 
@@ -29,7 +31,9 @@ Lock mode posts characters to the window directly, without going through the key
 
 ## Hotkeys
 
-| Key | Does |
+These work from any app. To change one, open Settings, click its key, then press the new combination (Esc cancels, ↺ puts the default back). Scribe warns you if two actions share a combination or if another app already has it. A single letter or number needs Ctrl or Alt with it, so it can't take over normal typing; F-keys can be used on their own.
+
+| Default | Does |
 | --- | --- |
 | F8 | Start, pause, resume |
 | F9 | Stop |
@@ -43,7 +47,11 @@ Lock mode posts characters to the window directly, without going through the key
 scribe --clipboard                 type whatever you last copied
 scribe --file notes.txt --wpm 90   type a file at 90 wpm
 type notes.txt | scribe --stdin    pipe text in
+scribe --file essay.txt --window "Document1 - Word"
+                                   type into that window in the background
 ```
+
+`--window` locks onto the first open window whose title contains that text.
 
 Other options: `--jitter 0-100`, `--countdown <seconds>` (default 3), `--punct-pause <ms>`.
 
@@ -68,6 +76,10 @@ rustup target add x86_64-pc-windows-gnu
 sudo apt install gcc-mingw-w64-x86-64
 cargo build --release --target x86_64-pc-windows-gnu
 ```
+
+## Testing lock mode
+
+`scripts/lock-test.ps1` opens a small text box, sends it to the background (add `-Minimize` to minimize it), has Scribe type a paragraph into it with `--window`, and checks that every character arrived.
 
 ## Good to know
 
