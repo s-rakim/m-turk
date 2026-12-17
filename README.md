@@ -6,11 +6,11 @@ Scribe types out text one key at a time, the way a person would, from a small ov
 
 It floats above your other windows and, by default, clicking it doesn't take focus away from the app you're typing into. Drag any empty part of it to move it. Right-click for the quick menu.
 
-It's a white and blue glass panel. On Windows, whatever is behind it gets blurred (Windows 11 22H2 and later use acrylic, Windows 10 uses a lighter blur), and the panel adds a glossy rim and a soft top highlight.
+It's a glass panel in white and blue, or dark if you prefer (Settings > Theme, or the ☀/🌙 button; "Match Windows" follows your Windows app mode). On Windows, Scribe frosts whatever is behind it: it grabs that part of the screen a dozen times a second, blurs it, and draws it inside the HUD's outline, with a glossy rim and a soft highlight on top. Windows' own blur can't follow a rounded shape, which is why Scribe does it itself. While frosting is on, Windows leaves the HUD out of screenshots and screen recordings.
 
 - **Shapes:** rectangle, rounded (with an adjustable corner radius), pill (a slim one-line bar) and circle (a play button with a progress ring; scroll over it to change speed). The window itself is cut to the shape, so the corners really are gone and clicks there go to whatever is behind.
 - **Size:** drag the corner grip, or set exact width and height in Settings.
-- **Opacity:** 15% (barely-there glass) to 100% (frosted white). With "Go solid when the mouse is over it" ticked, it turns fully visible while you hover over it. You can also switch the background blur off.
+- **Opacity:** 15% (barely-there glass) to 100% (frosted white). With "Go solid when the mouse is over it" ticked, it turns fully visible while you hover over it. You can also switch the frosting off.
 - **Text size:** 70% to 180%.
 
 Your text, settings, hotkeys and the HUD's position are saved when you close it.

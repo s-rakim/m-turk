@@ -58,6 +58,14 @@ mod imp {
         Some(LockTarget { window: fg, focus: focus_of(fg), title: window_title(fg) })
     }
 
+    /// A lock target for a window that may not be in front right now.
+    pub fn capture_window(hwnd: usize) -> Option<LockTarget> {
+        if hwnd == 0 || unsafe { IsWindow(h(hwnd)) } == 0 {
+            return None;
+        }
+        Some(LockTarget { window: hwnd, focus: focus_of(hwnd), title: window_title(hwnd) })
+    }
+
     fn focus_of(window: usize) -> usize {
         let tid = unsafe { GetWindowThreadProcessId(h(window), std::ptr::null_mut()) };
         let mut gti: GUITHREADINFO = unsafe { zeroed() };
@@ -215,6 +223,9 @@ mod imp {
     }
     pub fn refresh(_t: &mut LockTarget) -> bool {
         false
+    }
+    pub fn capture_window(_hwnd: usize) -> Option<LockTarget> {
+        None
     }
     pub fn find_window(_needle: &str) -> Option<LockTarget> {
         None

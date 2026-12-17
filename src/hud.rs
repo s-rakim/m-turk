@@ -1,9 +1,10 @@
 //! The overlay: a small always-on-top glass panel you can reshape, resize and fade.
 
+use crate::backdrop::Backdrop;
 use crate::engine::{Shared, Status, MAX_WPM, MIN_WPM};
 use crate::hotkeys::{self, Action, Bindings, Hotkeys};
 use crate::target::{self, LockTarget, CAN_LOCK};
-use crate::theme::{self, Outline, BLUE, BLUE_DARK, TEXT, TEXT_MUTED, WARN};
+use crate::theme::{self, Outline};
 use eframe::egui::{
     self, text::LayoutJob, Align, Align2, Color32, FontId, Layout, Pos2, Rect, RichText, Sense,
     Stroke, TextFormat, TextStyle, UiBuilder, Vec2, ViewportCommand,
@@ -15,6 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const PREFS_KEY: &str = "scribe-prefs";
+const PREFS_VERSION: u32 = 3;
 const SETTINGS_SIZE: [f32; 2] = [390.0, 600.0];
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
@@ -40,6 +42,11 @@ impl Shape {
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(default)]
 pub struct Prefs {
+    /// Bumped when a default changes in a way old saved settings should pick up.
+    /// Settings saved before this existed read as 0.
+    #[serde(default)]
+    pub version: Version,
+    pub theme: theme::Mode,
     pub shape: Shape,
     pub radius: f32,
     pub panel_size: [f32; 2],
@@ -61,13 +68,15 @@ pub struct Prefs {
 impl Default for Prefs {
     fn default() -> Self {
         Prefs {
+            version: Version(PREFS_VERSION),
+            theme: theme::Mode::System,
             shape: Shape::Rounded,
             radius: 20.0,
             panel_size: [370.0, 420.0],
             pill_size: [460.0, 50.0],
             circle_size: 140.0,
             opacity: 0.55,
-            solid_on_hover: true,
+            solid_on_hover: false,
             glass_blur: true,
             text_scale: 1.0,
             no_steal_focus: true,
@@ -80,6 +89,10 @@ impl Default for Prefs {
         }
     }
 }
+
+/// Its own type so a missing value defaults to 0, not to the current version.
+#[derive(Serialize, Deserialize, Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct Version(pub u32);
 
 pub struct Hud {
     prefs: Prefs,
@@ -98,15 +111,20 @@ pub struct Hud {
     size_set_at: Instant,
     region_key: (Outline, i32, i32, i32),
     blur_on: bool,
+    backdrop: Backdrop,
+    snapshot: Option<(std::path::PathBuf, Instant)>,
     lock_wait_until: Option<Instant>,
     base_text: Vec<(TextStyle, f32)>,
     applied_scale: f32,
     scroll_acc: f32,
     logo: Option<egui::TextureHandle>,
+    dark: bool,
+    theme_checked: Instant,
 }
 
-pub fn run() -> eframe::Result {
+pub fn run(profile: Option<std::path::PathBuf>, snapshot: Option<std::path::PathBuf>) -> eframe::Result {
     let options = eframe::NativeOptions {
+        persistence_path: profile.map(|d| d.join("app.ron")),
         viewport: egui::ViewportBuilder::default()
             .with_title("Scribe")
             .with_inner_size([370.0, 420.0])
@@ -122,7 +140,15 @@ pub fn run() -> eframe::Result {
         persist_window: true,
         ..Default::default()
     };
-    eframe::run_native("Scribe", options, Box::new(|cc| Ok(Box::new(Hud::new(cc)))))
+    eframe::run_native(
+        "Scribe",
+        options,
+        Box::new(|cc| {
+            let mut hud = Hud::new(cc);
+            hud.snapshot = snapshot.map(|p| (p, Instant::now() + Duration::from_secs(3)));
+            Ok(Box::new(hud))
+        }),
+    )
 }
 
 fn window_handle(cc: &eframe::CreationContext<'_>) -> usize {
@@ -137,13 +163,24 @@ fn window_handle(cc: &eframe::CreationContext<'_>) -> usize {
 
 impl Hud {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        let prefs: Prefs = cc
+        let mut prefs: Prefs = cc
             .storage
             .and_then(|s| eframe::get_value(s, PREFS_KEY))
             .unwrap_or_default();
+        if prefs.version.0 < PREFS_VERSION {
+            // Older builds defaulted to a solid-on-hover square panel, which
+            // hid both the glass and the rounded corners.
+            prefs.solid_on_hover = false;
+            if prefs.shape == Shape::Rectangle {
+                prefs.shape = Shape::Rounded;
+            }
+            prefs.radius = prefs.radius.max(20.0);
+            prefs.version = Version(PREFS_VERSION);
+        }
 
         theme::install_fonts(&cc.egui_ctx);
-        theme::apply_visuals(&cc.egui_ctx);
+        let dark = prefs.theme.resolve();
+        theme::apply_visuals(&cc.egui_ctx, dark);
 
         let shared = Arc::new(Shared::default());
         shared.wpm.store(prefs.wpm, Relaxed);
@@ -153,6 +190,7 @@ impl Hud {
 
         let hwnd = window_handle(cc);
         shared.own_window.store(hwnd, Relaxed);
+        shared.watch_foreground();
         target::set_no_activate(hwnd, prefs.no_steal_focus);
 
         let ctx = cc.egui_ctx.clone();
@@ -165,7 +203,6 @@ impl Hud {
         let mut hotkeys = Hotkeys::new(&shared, &hotkey_events, &ctx);
         let hotkey_problems = hotkeys.apply(&prefs.hotkeys);
 
-        let blur_on = prefs.glass_blur && theme::set_backdrop_blur(hwnd, true).is_ok();
 
         let base_text = egui::Style::default()
             .text_styles
@@ -188,12 +225,16 @@ impl Hud {
             last_size: Vec2::ZERO,
             size_set_at: Instant::now(),
             region_key: (Outline::Ellipse, 0, 0, 0),
-            blur_on,
+            blur_on: false,
+            backdrop: Backdrop::new(),
+            snapshot: None,
             lock_wait_until: None,
             base_text,
             applied_scale: 0.0,
             scroll_acc: 0.0,
             logo: load_logo(&cc.egui_ctx),
+            dark,
+            theme_checked: Instant::now(),
         }
     }
 
@@ -238,7 +279,7 @@ impl Hud {
             self.shared.set_message("");
             return;
         }
-        match target::capture_foreground(self.hwnd) {
+        match self.shared.lock_candidate() {
             Some(t) => *self.shared.lock.lock().unwrap() = Some(t),
             None => {
                 // The HUD itself has focus, so give the user a moment to click
@@ -336,9 +377,17 @@ impl Hud {
                 ctx.request_repaint_after(Duration::from_millis(100));
             }
         }
+        if self.theme_checked.elapsed() > Duration::from_secs(2) || self.prefs.theme != theme::Mode::System {
+            self.theme_checked = Instant::now();
+            let dark = self.prefs.theme.resolve();
+            if dark != self.dark {
+                self.dark = dark;
+                theme::apply_visuals(ctx, dark);
+            }
+        }
         let want_blur = self.prefs.glass_blur;
         if want_blur != self.blur_on {
-            let ok = theme::set_backdrop_blur(self.hwnd, want_blur).is_ok();
+            let ok = self.backdrop.enable(self.hwnd, want_blur);
             self.blur_on = want_blur && ok;
             if want_blur && !ok {
                 self.prefs.glass_blur = false;
@@ -446,7 +495,7 @@ impl Hud {
         let s = &self.shared;
         let msg = s.message.lock().unwrap().clone();
         if !msg.is_empty() {
-            return (msg, WARN);
+            return (msg, theme::warn());
         }
         let done = s.done.load(Relaxed);
         let total = s.total.load(Relaxed);
@@ -467,7 +516,7 @@ impl Hud {
             Status::Stopped => format!("Stopped at {done} / {total}"),
             Status::Failed => "Failed".into(),
         };
-        (t, TEXT_MUTED)
+        (t, theme::muted())
     }
 
     fn progress(&self) -> f32 {
@@ -493,7 +542,7 @@ impl Hud {
         if ui.small_button("−").on_hover_text(slower).clicked() {
             self.shared.nudge_wpm(-5);
         }
-        ui.label(RichText::new(format!("{} wpm", self.shared.wpm.load(Relaxed))).monospace().color(TEXT));
+        ui.label(RichText::new(format!("{} wpm", self.shared.wpm.load(Relaxed))).monospace().color(theme::text()));
         if ui.small_button("+").on_hover_text(faster).clicked() {
             self.shared.nudge_wpm(5);
         }
@@ -552,6 +601,13 @@ impl Hud {
             }
         }
         ui.separator();
+        ui.menu_button("Theme", |ui| {
+            for m in theme::Mode::ALL {
+                if ui.radio_value(&mut self.prefs.theme, m, m.label()).clicked() {
+                    ui.close();
+                }
+            }
+        });
         ui.menu_button("Shape", |ui| {
             for s in Shape::ALL {
                 if ui.radio_value(&mut self.prefs.shape, s, s.label()).clicked() {
@@ -588,17 +644,17 @@ impl Hud {
                 let h = ui.text_style_height(&TextStyle::Body) * 1.35;
                 ui.add(egui::Image::new((logo.id(), Vec2::splat(h))));
             }
-            ui.label(RichText::new("Scribe").strong().size(ui.text_style_height(&TextStyle::Body) * 1.1).color(TEXT));
+            ui.label(RichText::new("Scribe").strong().size(ui.text_style_height(&TextStyle::Body) * 1.1).color(theme::text()));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui.small_button("×").on_hover_text("Quit").clicked() {
                     ctx.send_viewport_cmd(ViewportCommand::Close);
                 }
-                if ui.small_button("⚙").on_hover_text("Size, shape, glass, hotkeys…").clicked() {
+                if ui.small_button("⚙").on_hover_text("Size, shape, glass, theme, hotkeys…").clicked() {
                     self.show_settings = true;
                 }
-                if ui.small_button("🔄").on_hover_text("Cycle shape").clicked() {
-                    let i = Shape::ALL.iter().position(|s| *s == self.prefs.shape).unwrap_or(0);
-                    self.prefs.shape = Shape::ALL[(i + 1) % Shape::ALL.len()];
+                let (icon, next) = if self.dark { ("☀", theme::Mode::Light) } else { ("🌙", theme::Mode::Dark) };
+                if ui.small_button(icon).on_hover_text("Switch light / dark").clicked() {
+                    self.prefs.theme = next;
                 }
             });
         });
@@ -607,8 +663,8 @@ impl Hud {
         // Text
         let text_h = (ui.available_height() - 182.0 * self.prefs.text_scale).max(30.0);
         egui::Frame::new()
-            .fill(Color32::from_white_alpha(150))
-            .stroke(Stroke::new(1.0, Color32::from_black_alpha(18)))
+            .fill(theme::field_fill())
+            .stroke(Stroke::new(1.0, theme::field_stroke()))
             .corner_radius(12.0)
             .inner_margin(8.0)
             .show(ui, |ui| {
@@ -625,7 +681,7 @@ impl Hud {
                                     .hint_text("Paste or type here"),
                             );
                         } else if self.prefs.text.is_empty() {
-                            ui.label(RichText::new("Copy text anywhere, then press 📋 Paste.").color(TEXT_MUTED));
+                            ui.label(RichText::new("Copy text anywhere, then press 📋 Paste.").color(theme::muted()));
                         } else {
                             ui.label(self.preview_job(ui));
                         }
@@ -648,7 +704,7 @@ impl Hud {
 
         // Speed
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Speed").color(TEXT));
+            ui.label(RichText::new("Speed").color(theme::text()));
             let mut wpm = self.shared.wpm.load(Relaxed);
             if ui.small_button("−").on_hover_text(self.keys(Action::Slower)).clicked() {
                 self.shared.nudge_wpm(-5);
@@ -668,7 +724,7 @@ impl Hud {
             }
         });
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Human feel").color(TEXT));
+            ui.label(RichText::new("Human feel").color(theme::text()));
             let mut j = self.shared.jitter.load(Relaxed);
             if ui
                 .add(egui::Slider::new(&mut j, 0..=100).suffix("%").trailing_fill(true))
@@ -703,10 +759,10 @@ impl Hud {
             Some(t) => format!("🔒 {}", if t.title.is_empty() { "(untitled window)".into() } else { t.title }),
             None => "Types into whichever window has focus".into(),
         };
-        ui.add(egui::Label::new(RichText::new(where_to).small().color(TEXT_MUTED)).truncate());
+        ui.add(egui::Label::new(RichText::new(where_to).small().color(theme::muted())).truncate());
 
         let (status, color) = self.status_text();
-        ui.add(egui::ProgressBar::new(self.progress()).desired_height(5.0).fill(BLUE));
+        ui.add(egui::ProgressBar::new(self.progress()).desired_height(5.0).fill(theme::blue()));
         ui.add(egui::Label::new(RichText::new(status).small().color(color)).truncate());
     }
 
@@ -726,8 +782,8 @@ impl Hud {
             .unwrap_or(self.prefs.text.len());
         let (a, b) = self.prefs.text.split_at(split);
         let mut job = LayoutJob::default();
-        job.append(a, 0.0, TextFormat::simple(font.clone(), BLUE));
-        job.append(b, 0.0, TextFormat::simple(font, TEXT));
+        job.append(a, 0.0, TextFormat::simple(font.clone(), theme::blue()));
+        job.append(b, 0.0, TextFormat::simple(font, theme::text()));
         job
     }
 
@@ -752,7 +808,7 @@ impl Hud {
                     self.show_settings = true;
                 }
                 let (status, _) = self.status_text();
-                ui.add(egui::ProgressBar::new(self.progress()).desired_height(5.0).fill(BLUE))
+                ui.add(egui::ProgressBar::new(self.progress()).desired_height(5.0).fill(theme::blue()))
                     .on_hover_text(status);
             });
         });
@@ -764,14 +820,14 @@ impl Hud {
         let painter = ui.painter().clone();
 
         // Progress ring
-        painter.circle_stroke(c, r - 7.0, Stroke::new(4.0, Color32::from_black_alpha(22)));
-        arc(&painter, c, r - 7.0, self.progress(), Stroke::new(4.0, BLUE));
+        painter.circle_stroke(c, r - 7.0, Stroke::new(4.0, theme::track()));
+        arc(&painter, c, r - 7.0, self.progress(), Stroke::new(4.0, theme::blue()));
 
         // Play / pause
         let br = r * 0.40;
         let btn = Rect::from_center_size(c - Vec2::new(0.0, r * 0.08), Vec2::splat(br * 2.0));
         let resp = ui.interact(btn, ui.scope_id().with("play"), Sense::click());
-        let fill = if resp.hovered() { BLUE_DARK } else { BLUE };
+        let fill = if resp.hovered() { theme::blue_dark() } else { theme::blue() };
         painter.circle_filled(btn.center() + Vec2::new(0.0, 1.5), br, Color32::from_black_alpha(25));
         painter.circle_filled(btn.center(), br, fill);
         painter.circle_stroke(btn.center(), br - 1.0, Stroke::new(1.0, Color32::from_white_alpha(90)));
@@ -792,7 +848,7 @@ impl Hud {
             Align2::CENTER_CENTER,
             format!("{} wpm", self.shared.wpm.load(Relaxed)),
             FontId::monospace((r * 0.16).max(9.0)),
-            TEXT,
+            theme::text(),
         );
         if self.locked().is_some() {
             painter.text(
@@ -800,7 +856,7 @@ impl Hud {
                 Align2::CENTER_CENTER,
                 "🔒",
                 FontId::proportional((r * 0.16).max(9.0)),
-                TEXT,
+                theme::text(),
             );
         }
 
@@ -821,7 +877,7 @@ impl Hud {
     fn settings_ui(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Settings").strong().size(ui.text_style_height(&TextStyle::Body) * 1.15).color(TEXT));
+            ui.label(RichText::new("Settings").strong().size(ui.text_style_height(&TextStyle::Body) * 1.15).color(theme::text()));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui.add(theme::primary("Done")).clicked() {
                     if self.recording.is_some() {
@@ -835,6 +891,14 @@ impl Hud {
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             section(ui, "Look");
             egui::Grid::new("look").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
+                ui.label("Theme");
+                ui.horizontal_wrapped(|ui| {
+                    for m in theme::Mode::ALL {
+                        ui.selectable_value(&mut self.prefs.theme, m, m.label());
+                    }
+                });
+                ui.end_row();
+
                 ui.label("Shape");
                 ui.horizontal_wrapped(|ui| {
                     for s in Shape::ALL {
@@ -882,8 +946,8 @@ impl Hud {
                 ui.end_row();
                 ui.label("Glass");
                 ui.vertical(|ui| {
-                    ui.checkbox(&mut p.glass_blur, "Blur what's behind the HUD")
-                        .on_hover_text("Windows 10 and 11 only.");
+                    ui.checkbox(&mut p.glass_blur, "Frost what's behind the HUD")
+                        .on_hover_text("Windows only. While this is on, screenshots and screen recordings leave the HUD out.");
                     ui.checkbox(&mut p.solid_on_hover, "Go solid when the mouse is over it");
                 });
                 ui.end_row();
@@ -941,7 +1005,7 @@ impl Hud {
             });
 
             section(ui, "Hotkeys");
-            ui.label(RichText::new("They work from any app. Click one, then press the new keys. Esc cancels.").small().color(TEXT_MUTED));
+            ui.label(RichText::new("They work from any app. Click one, then press the new keys. Esc cancels.").small().color(theme::muted()));
             ui.add_space(4.0);
             egui::Grid::new("hotkeys").num_columns(3).spacing([10.0, 6.0]).show(ui, |ui| {
                 for a in Action::ALL {
@@ -951,7 +1015,7 @@ impl Hud {
                     let btn = if recording {
                         theme::primary(&text)
                     } else {
-                        egui::Button::new(RichText::new(text).monospace().color(BLUE_DARK))
+                        egui::Button::new(RichText::new(text).monospace().color(theme::blue_dark()))
                     };
                     if ui.add(btn.min_size(Vec2::new(140.0, 0.0))).clicked() {
                         if recording {
@@ -973,10 +1037,10 @@ impl Hud {
                 }
             });
             if !self.record_error.is_empty() && self.recording.is_some() {
-                ui.label(RichText::new(&self.record_error).small().color(WARN));
+                ui.label(RichText::new(&self.record_error).small().color(theme::warn()));
             }
             for p in &self.hotkey_problems {
-                ui.label(RichText::new(format!("⚠ {p}")).small().color(WARN));
+                ui.label(RichText::new(format!("⚠ {p}")).small().color(theme::warn()));
             }
 
             ui.add_space(10.0);
@@ -989,7 +1053,7 @@ impl Hud {
 
 fn section(ui: &mut egui::Ui, title: &str) {
     ui.add_space(6.0);
-    ui.label(RichText::new(title).strong().color(BLUE_DARK));
+    ui.label(RichText::new(title).strong().color(theme::blue_dark()));
     ui.add_space(2.0);
 }
 
@@ -1039,20 +1103,45 @@ impl eframe::App for Hud {
         self.sync_size(&ctx);
         self.record_keys(&ctx);
 
+        // Windows resets extended window styles whenever the window's state
+        // changes, so put "don't take focus" back each frame.
+        target::set_no_activate(self.hwnd, !self.want_keyboard() && self.prefs.no_steal_focus);
+
         let rect = ui.max_rect();
         self.sync_region(&ctx, rect);
 
         let hovered = ctx.input(|i| i.pointer.hover_pos().is_some());
-        let opacity = if (self.prefs.solid_on_hover && hovered) || self.show_settings {
+        let opacity = if self.prefs.solid_on_hover && hovered && !self.show_settings {
             1.0
         } else {
             self.prefs.opacity
         };
 
         let kind = self.outline_kind(rect);
-        theme::paint_glass(&ui.painter().clone(), rect, kind, opacity);
+        let painter = ui.painter().clone();
+        if self.blur_on {
+            if let Some(tex) = self.backdrop.texture(&ctx, self.hwnd) {
+                theme::paint_backdrop(&painter, rect, kind, tex.id());
+            }
+        }
+        theme::paint_glass(&painter, rect, kind, opacity);
+
+        if let Some((path, at)) = self.snapshot.clone() {
+            if Instant::now() >= at {
+                self.snapshot = None;
+                ctx.send_viewport_cmd(ViewportCommand::Screenshot(egui::ScreenshotCallback::new(move |img| {
+                    let [w, h] = img.resolution();
+                    let bytes: Vec<u8> = img.pixels().iter().flat_map(|c| c.to_array()).collect();
+                    if let Some(buf) = image::RgbaImage::from_raw(w as u32, h as u32, bytes) {
+                        let _ = buf.save(&path);
+                    }
+                })));
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(200));
+            }
+        }
         // Content fades less than the glass so text stays readable.
-        ui.set_opacity(0.45 + 0.55 * opacity);
+        ui.set_opacity(0.72 + 0.28 * opacity);
 
         // Empty space: drag to move, right-click for the menu.
         let bg = ui.interact(rect, ui.scope_id().with("bg"), Sense::click_and_drag());
@@ -1111,7 +1200,7 @@ fn resize_grip(ui: &mut egui::Ui, rect: Rect, rounded: bool, radius: f32) {
             .send_viewport_cmd(ViewportCommand::BeginResize(egui::ResizeDirection::SouthEast));
     }
     let p = ui.painter();
-    let col = Color32::from_black_alpha(60);
+    let col = if theme::is_dark() { Color32::from_white_alpha(70) } else { Color32::from_black_alpha(60) };
     for k in [4.0, 8.0, 12.0] {
         p.line_segment(
             [Pos2::new(corner.x - k, corner.y), Pos2::new(corner.x, corner.y - k)],

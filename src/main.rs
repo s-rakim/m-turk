@@ -1,6 +1,7 @@
 // Release builds on Windows open no console window behind the HUD.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod backdrop;
 mod engine;
 mod hotkeys;
 mod hud;
@@ -46,6 +47,14 @@ struct Args {
     #[arg(short, long, default_value_t = 3)]
     countdown: u32,
 
+    /// Keep the HUD's settings in this folder instead of the usual one
+    #[arg(long, value_name = "DIR", hide = true)]
+    profile: Option<std::path::PathBuf>,
+
+    /// Save a picture of the HUD's first few seconds to this PNG (for testing)
+    #[arg(long, value_name = "PNG", hide = true)]
+    snapshot: Option<std::path::PathBuf>,
+
     /// Extra milliseconds after . ! ? and newlines
     #[arg(long, default_value_t = 250)]
     punct_pause: u32,
@@ -61,7 +70,7 @@ fn main() {
         std::process::exit(run_cli(&args));
     }
 
-    if let Err(e) = hud::run() {
+    if let Err(e) = hud::run(args.profile.clone(), args.snapshot.clone()) {
         eprintln!("scribe: couldn't open the HUD: {e}");
         std::process::exit(1);
     }

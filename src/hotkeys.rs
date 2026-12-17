@@ -1,7 +1,6 @@
 //! System-wide hotkeys, rebindable from the settings panel.
 
 use crate::engine::Shared;
-use crate::target;
 use eframe::egui;
 use global_hotkey::hotkey::HotKey;
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
@@ -193,11 +192,10 @@ impl Hotkeys {
                 Action::Slower => shared.nudge_wpm(-5),
                 Action::Lock => {
                     if !shared.running.load(Relaxed) {
-                        let mut l = shared.lock.lock().unwrap();
-                        *l = match l.take() {
-                            Some(_) => None,
-                            None => target::capture_foreground(shared.own_window.load(Relaxed)),
-                        };
+                        let was_locked = shared.lock.lock().unwrap().take().is_some();
+                        if !was_locked {
+                            *shared.lock.lock().unwrap() = shared.lock_candidate();
+                        }
                     }
                 }
                 Action::Hide => events.lock().unwrap().push(Event::ToggleHidden),

@@ -66,6 +66,9 @@ pub struct Shared {
     pub own_window: AtomicUsize,
     /// Set by the F8 hotkey; the HUD hands over its text and starts.
     pub start_requested: AtomicBool,
+    /// The last window other than the HUD that was in front, so Lock still
+    /// picks the right one after you clicked the HUD.
+    pub last_foreign: Mutex<Option<LockTarget>>,
     repaint: Mutex<Option<Repaint>>,
 }
 
@@ -88,6 +91,7 @@ impl Default for Shared {
             message: Mutex::new(String::new()),
             own_window: AtomicUsize::new(0),
             start_requested: AtomicBool::new(false),
+            last_foreign: Mutex::new(None),
             repaint: Mutex::new(None),
         }
     }
@@ -141,6 +145,28 @@ impl Shared {
             me.running.store(false, Relaxed);
             me.paused.store(false, Relaxed);
             me.set_status(end);
+        });
+    }
+
+    /// What Lock should grab right now: the window in front, or if that's
+    /// the HUD itself, the window that was in front just before.
+    pub fn lock_candidate(&self) -> Option<LockTarget> {
+        let own = self.own_window.load(Relaxed);
+        target::capture_foreground(own).or_else(|| {
+            let last = self.last_foreign.lock().unwrap().clone()?;
+            target::capture_window(last.window)
+        })
+    }
+
+    /// Keep `last_foreign` up to date in the background.
+    pub fn watch_foreground(self: &Arc<Self>) {
+        let me = Arc::clone(self);
+        thread::spawn(move || loop {
+            let own = me.own_window.load(Relaxed);
+            if let Some(t) = target::capture_foreground(own) {
+                *me.last_foreign.lock().unwrap() = Some(t);
+            }
+            thread::sleep(Duration::from_millis(150));
         });
     }
 
