@@ -142,6 +142,8 @@ pub struct Hud {
     /// Typing a new name for this window.
     renaming: bool,
     title_applied: String,
+    /// While dragging the HUD: where the pointer and the window started.
+    drag: Option<((i32, i32), (i32, i32))>,
 }
 
 pub fn run(
@@ -293,6 +295,7 @@ impl Hud {
             was_running: false,
             renaming: false,
             title_applied: String::new(),
+            drag: None,
         }
     }
 
@@ -1470,7 +1473,22 @@ impl eframe::App for Hud {
         // Empty space: drag to move, right-click for the menu.
         let bg = ui.interact(rect, ui.scope_id().with("bg"), Sense::click_and_drag());
         if bg.drag_started_by(egui::PointerButton::Primary) {
-            ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+            // egui's own window drag only works while the window has keyboard
+            // focus, and the HUD normally never takes it. So move it by hand.
+            match (target::cursor_pos(), target::window_pos(self.hwnd)) {
+                (Some(c), Some(w)) => self.drag = Some((c, w)),
+                _ => ctx.send_viewport_cmd(ViewportCommand::StartDrag),
+            }
+        }
+        if let Some((c0, w0)) = self.drag {
+            if ctx.input(|i| i.pointer.primary_down()) {
+                if let Some(c) = target::cursor_pos() {
+                    target::move_window(self.hwnd, w0.0 + c.0 - c0.0, w0.1 + c.1 - c0.1);
+                }
+                ctx.request_repaint();
+            } else {
+                self.drag = None;
+            }
         }
         let bg = bg.on_hover_cursor(egui::CursorIcon::Grab);
         bg.context_menu(|ui| self.context_menu(ui));

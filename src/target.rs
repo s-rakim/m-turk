@@ -25,9 +25,9 @@ mod imp {
         GetAsyncKeyState, VK_CONTROL, VK_LWIN, VK_MENU, VK_RETURN, VK_RWIN, VK_TAB,
     };
     use windows_sys::core::BOOL;
-    use windows_sys::Win32::Foundation::{HWND, LPARAM};
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        EnumChildWindows, EnumWindows, GetClassNameW, IsWindowVisible,
+        EnumChildWindows, EnumWindows, GetClassNameW, GetCursorPos, GetWindowRect, IsWindowVisible,
         GetAncestor, GetForegroundWindow, GetGUIThreadInfo, GetWindowLongPtrW, GetWindowTextW,
         GetWindowThreadProcessId, IsWindow, PostMessageW, SetWindowLongPtrW, SetWindowPos,
         GA_ROOT, GUITHREADINFO, GWL_EXSTYLE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
@@ -209,6 +209,25 @@ mod imp {
             .any(|&vk| unsafe { GetAsyncKeyState(vk as i32) } as u16 & 0x8000 != 0)
     }
 
+    /// The mouse pointer in screen pixels.
+    pub fn cursor_pos() -> Option<(i32, i32)> {
+        let mut p = POINT { x: 0, y: 0 };
+        (unsafe { GetCursorPos(&mut p) } != 0).then_some((p.x, p.y))
+    }
+
+    /// A window's top-left corner in screen pixels.
+    pub fn window_pos(hwnd: usize) -> Option<(i32, i32)> {
+        let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        (unsafe { GetWindowRect(h(hwnd), &mut r) } != 0).then_some((r.left, r.top))
+    }
+
+    /// Move a window without activating it or changing its size or stacking.
+    pub fn move_window(hwnd: usize, x: i32, y: i32) {
+        unsafe {
+            SetWindowPos(h(hwnd), std::ptr::null_mut(), x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+    }
+
     pub fn is_foreground(own: usize) -> bool {
         own != 0 && root(unsafe { GetForegroundWindow() } as usize) == root(own)
     }
@@ -270,6 +289,13 @@ mod imp {
     pub fn modifiers_held() -> bool {
         false
     }
+    pub fn cursor_pos() -> Option<(i32, i32)> {
+        None
+    }
+    pub fn window_pos(_hwnd: usize) -> Option<(i32, i32)> {
+        None
+    }
+    pub fn move_window(_hwnd: usize, _x: i32, _y: i32) {}
     pub fn is_foreground(_own: usize) -> bool {
         false
     }
