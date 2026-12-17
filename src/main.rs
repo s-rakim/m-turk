@@ -1,0 +1,122 @@
+// Release builds on Windows open no console window behind the HUD.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
+mod engine;
+mod hud;
+mod target;
+
+use clap::Parser;
+use engine::{Shared, Status};
+use std::io::{Read, Write};
+use std::sync::atomic::Ordering::Relaxed;
+use std::sync::Arc;
+
+/// Types text one key at a time. Run with no options for the overlay HUD.
+#[derive(Parser, Debug)]
+#[command(name = "scribe", version)]
+struct Args {
+    /// Type whatever text is on the clipboard
+    #[arg(long, conflicts_with_all = ["file", "stdin"])]
+    clipboard: bool,
+
+    /// Type the contents of this file
+    #[arg(short, long, conflicts_with = "stdin")]
+    file: Option<String>,
+
+    /// Type text piped in on stdin
+    #[arg(long)]
+    stdin: bool,
+
+    /// Words per minute (5 characters = 1 word)
+    #[arg(short, long, default_value_t = 60)]
+    wpm: u32,
+
+    /// How uneven the gaps between keys are, 0-100
+    #[arg(short, long, default_value_t = 35)]
+    jitter: u32,
+
+    /// Seconds to wait first, so you can click into the target
+    #[arg(short, long, default_value_t = 3)]
+    countdown: u32,
+
+    /// Extra milliseconds after . ! ? and newlines
+    #[arg(long, default_value_t = 250)]
+    punct_pause: u32,
+}
+
+fn main() {
+    if std::env::args_os().len() > 1 {
+        target::attach_parent_console();
+    }
+    let args = Args::parse();
+
+    if args.clipboard || args.file.is_some() || args.stdin {
+        std::process::exit(run_cli(&args));
+    }
+
+    if let Err(e) = hud::run() {
+        eprintln!("scribe: couldn't open the HUD: {e}");
+        std::process::exit(1);
+    }
+}
+
+fn run_cli(args: &Args) -> i32 {
+    let text = if args.clipboard {
+        match arboard::Clipboard::new().and_then(|mut c| c.get_text()) {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("scribe: couldn't read the clipboard: {e}");
+                return 1;
+            }
+        }
+    } else if let Some(path) = &args.file {
+        match std::fs::read_to_string(path) {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("scribe: couldn't read {path}: {e}");
+                return 1;
+            }
+        }
+    } else {
+        let mut s = String::new();
+        if let Err(e) = std::io::stdin().read_to_string(&mut s) {
+            eprintln!("scribe: couldn't read stdin: {e}");
+            return 1;
+        }
+        s
+    };
+
+    let shared = Arc::new(Shared::default());
+    shared.wpm.store(args.wpm.clamp(engine::MIN_WPM, engine::MAX_WPM), Relaxed);
+    shared.jitter.store(args.jitter.min(100), Relaxed);
+    shared.countdown.store(args.countdown, Relaxed);
+    shared.punct_pause.store(args.punct_pause, Relaxed);
+    *shared.text.lock().unwrap() = text;
+
+    {
+        let s = Arc::clone(&shared);
+        shared.set_repaint(move || {
+            let mut err = std::io::stderr().lock();
+            match s.status() {
+                Status::Countdown => {
+                    let _ = write!(err, "\rstarting in {}… ", s.countdown_left.load(Relaxed));
+                }
+                Status::Typing => {
+                    let _ = write!(err, "\r{}/{}        ", s.done.load(Relaxed), s.total.load(Relaxed));
+                }
+                _ => {}
+            }
+        });
+    }
+
+    let status = engine::run_blocking(&shared);
+    eprintln!();
+    let msg = shared.message.lock().unwrap().clone();
+    if !msg.is_empty() {
+        eprintln!("scribe: {msg}");
+    }
+    match status {
+        Status::Done => 0,
+        _ => 1,
+    }
+}

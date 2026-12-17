@@ -1,0 +1,26 @@
+[package]
+name = "scribe"
+version = "0.2.0"
+edition = "2021"
+description = "Types text one key at a time, from a small always-on-top HUD"
+
+[dependencies]
+enigo = "0.6"
+clap = { version = "4", features = ["derive"] }
+eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow", "persistence", "x11", "wayland"] }
+egui = { version = "0.38", default-features = false, features = ["monochrome_emoji_fonts"] }
+serde = { version = "1", features = ["derive"] }
+arboard = "3"
+global-hotkey = "0.11"
+raw-window-handle = "0.6"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_Console", "Win32_System_Threading"] }
+
+[profile.release]
+opt-level = 3
+strip = true
+lto = "thin"
+
+[build-dependencies]
+winresource = "0.1"
