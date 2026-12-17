@@ -1,10 +1,10 @@
 # Scribe
 
-Scribe types out text one key at a time, the way a person would, from a small overlay that stays on top of everything else. Copy some text, hit Paste, click where you want it typed, press F8.
+Scribe types out text one key at a time, from a small overlay that stays on top of everything else. Copy some text, hit Paste, click where you want it typed, press F8.
 
 ## The HUD
 
-It floats above your other windows and, by default, clicking it doesn't take focus away from the app you're typing into. Drag it by anything that isn't a button (the title, the text, the gaps) to move it. Right-click for the quick menu.
+It floats above your other windows and, by default, clicking it doesn't take focus away from the app you're typing into.
 
 It's a frosted glass panel, light or dark (Settings > Theme, or the ☀/🌙 button; "Match Windows" follows your Windows app mode). On Windows, Scribe frosts whatever is behind it: it grabs that part of the screen a dozen times a second, blurs it, and draws it inside the HUD's outline, with a glossy rim and a soft highlight on top. Windows' own blur can't follow a rounded shape, which is why Scribe does it itself. While frosting is on, Windows leaves the HUD out of screenshots and screen recordings.
 
