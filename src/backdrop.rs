@@ -49,6 +49,7 @@ impl Backdrop {
             if let Some((w, h, mut rgba)) = imp::capture_under(hwnd, SCALE) {
                 blur(&mut rgba, w, h, 2);
                 blur(&mut rgba, w, h, 2);
+                vibrancy(&mut rgba, crate::theme::is_dark());
                 let img = ColorImage::from_rgba_unmultiplied([w, h], &rgba);
                 match &mut self.texture {
                     Some(t) => t.set(img, TextureOptions::LINEAR),
@@ -58,6 +59,21 @@ impl Backdrop {
         }
         ctx.request_repaint_after(FRAME);
         self.texture.as_ref()
+    }
+}
+
+/// Livelier colour and a lift toward white (light theme) or black (dark),
+/// so the frost reads as bright glass rather than a grey smear.
+fn vibrancy(px: &mut [u8], dark: bool) {
+    const SATURATE: f32 = 1.35;
+    for p in px.chunks_exact_mut(4) {
+        let (r, g, b) = (p[0] as f32, p[1] as f32, p[2] as f32);
+        let l = 0.299 * r + 0.587 * g + 0.114 * b;
+        for (i, c) in [r, g, b].into_iter().enumerate() {
+            let v = l + (c - l) * SATURATE;
+            let v = if dark { v * 0.62 } else { v * 0.66 + 255.0 * 0.34 };
+            p[i] = v.clamp(0.0, 255.0) as u8;
+        }
     }
 }
 

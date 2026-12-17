@@ -9,7 +9,7 @@
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -17,7 +17,10 @@ use std::time::Duration;
 use tungstenite::handshake::server::{ErrorResponse, Request, Response};
 use tungstenite::{Message, WebSocket};
 
+/// Each running Scribe takes the first free port from here; the extension
+/// talks to all of them.
 pub const PORT: u16 = 47321;
+pub const PORTS: u16 = 8;
 /// Fixed by the public key in extension/manifest.json.
 pub const EXTENSION_ID: &str = "lbknpnbndmjohgacphimkchbkcoijhdb";
 
@@ -30,21 +33,33 @@ pub struct Bridge {
     next_id: AtomicU64,
     connected: AtomicBool,
     pub listening: AtomicBool,
+    /// The port this Scribe ended up on.
+    port: AtomicU16,
 }
 
 impl Bridge {
     pub fn start() -> Arc<Bridge> {
-        Self::start_on(PORT)
+        Self::start_in(PORT, PORTS)
     }
 
-    fn start_on(port: u16) -> Arc<Bridge> {
+    fn start_in(first: u16, count: u16) -> Arc<Bridge> {
         let bridge = Arc::new(Bridge::default());
         let b = Arc::clone(&bridge);
         thread::spawn(move || {
-            let Ok(listener) = TcpListener::bind(("127.0.0.1", port)) else {
-                return; // another Scribe already owns the port
+            let Some((port, listener)) =
+                (first..first + count).find_map(|p| TcpListener::bind(("127.0.0.1", p)).ok().map(|l| (p, l)))
+            else {
+                return; // every port is taken by other Scribes
             };
+            b.port.store(port, Relaxed);
             b.listening.store(true, Relaxed);
+            // Tell the Scribes already running that we're here, so they get
+            // the extension to look for us straight away.
+            thread::spawn(move || {
+                for other in (first..first + count).filter(|p| *p != port) {
+                    poke(other);
+                }
+            });
             for stream in listener.incoming().flatten() {
                 let b = Arc::clone(&b);
                 thread::spawn(move || b.serve(stream));
@@ -58,8 +73,15 @@ impl Bridge {
     }
 
     fn serve(self: Arc<Self>, stream: TcpStream) {
+        let mut poked = false;
         let origin_ok = |req: &Request, resp: Response| -> Result<Response, ErrorResponse> {
             let origin = req.headers().get("origin").and_then(|o| o.to_str().ok()).unwrap_or("");
+            // Another Scribe saying hello. Programs send no Origin; web pages
+            // always do, so a page can't pass for one.
+            if req.uri().path() == "/poke" && req.headers().get("origin").is_none() {
+                poked = true;
+                return Ok(resp);
+            }
             // Chrome, Brave and Vivaldi say chrome-extension://, Edge may say extension://.
             let ours = origin == format!("chrome-extension://{EXTENSION_ID}")
                 || origin == format!("extension://{EXTENSION_ID}");
@@ -75,6 +97,14 @@ impl Bridge {
         let Ok(mut ws) = tungstenite::accept_hdr(stream, origin_ok) else {
             return;
         };
+        if poked {
+            if let Some((_, out)) = self.outbox.lock().unwrap().as_ref() {
+                let _ = out.send(json!({"type": "scan"}).to_string());
+            }
+            let _ = ws.close(None);
+            let _ = ws.flush();
+            return;
+        }
         let _ = ws.get_mut().set_read_timeout(Some(Duration::from_millis(15)));
 
         let (tx, rx) = mpsc::channel::<String>();
@@ -120,6 +150,11 @@ impl Bridge {
                 Err(_) => return,
             }
         }
+    }
+
+    #[cfg(test)]
+    fn port(&self) -> u16 {
+        self.port.load(Relaxed)
     }
 
     /// Send a request and wait for the extension's answer.
@@ -177,6 +212,23 @@ impl Bridge {
     }
 }
 
+/// Knock on another Scribe's port.
+fn poke(port: u16) {
+    use tungstenite::client::IntoClientRequest;
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    let Ok(stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(200)) else {
+        return;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
+    let Ok(req) = format!("ws://127.0.0.1:{port}/poke").into_client_request() else {
+        return;
+    };
+    if let Ok((mut ws, _)) = tungstenite::client(req, stream) {
+        let _ = ws.close(None);
+        let _ = ws.flush();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -203,9 +255,26 @@ mod tests {
     }
 
     #[test]
+    fn several_scribes_share_the_range() {
+        let a = Bridge::start_in(47380, 3);
+        wait(|| a.listening.load(Relaxed));
+        let mut ext = dial(a.port(), &format!("chrome-extension://{EXTENSION_ID}")).unwrap();
+        wait(|| a.connected());
+
+        // A second Scribe takes the next port and tells the first, which asks
+        // the extension to look around.
+        let b = Bridge::start_in(47380, 3);
+        wait(|| b.listening.load(Relaxed));
+        assert_ne!(a.port(), b.port());
+        let msg = ext.read().unwrap();
+        let v: Value = serde_json::from_str(msg.to_text().unwrap()).unwrap();
+        assert_eq!(v["type"], "scan");
+    }
+
+    #[test]
     fn talks_only_to_the_extension() {
         let port = 47399;
-        let b = Bridge::start_on(port);
+        let b = Bridge::start_in(port, 1);
         wait(|| b.listening.load(Relaxed));
 
         assert!(dial(port, "https://example.com").is_err(), "a web page must be turned away");

@@ -6,35 +6,75 @@
 // type it through the DevTools protocol, which goes through the same input path
 // as a real keyboard and doesn't care which window has focus.
 //
-// Scribe listens on 127.0.0.1:47321 and only accepts this extension's origin.
-const SCRIBE = "ws://127.0.0.1:47321";
+// Every Scribe window listens on its own port from 127.0.0.1:47321 upward and
+// only accepts this extension's origin. We keep a socket to each of them.
+const FIRST_PORT = 47321;
+const PORTS = 8;
 const RETRY_MS = 3000;
 const PING_MS = 20000;
-let socket = null;
+const sockets = new Map();
 let retry;
-let ping;
+let scanning = false;
 // Tabs we hold a debugger session on, and tabs where you hit "Cancel" on
 // Chrome's debugging bar (we don't grab those again until Scribe lets go).
 const attached = new Set();
 const cancelled = new Set();
 function connect() {
-    if (socket && socket.readyState <= WebSocket.OPEN)
+    void scan();
+}
+// Walk the ports in order and connect to any Scribe we aren't talking to yet.
+// Scribes fill ports from the bottom, so two empty ports in a row means
+// there's nobody further up. A new Scribe window also asks the ones already
+// running to send us a "scan", so we find it straight away.
+async function scan() {
+    if (scanning)
         return;
+    scanning = true;
     clearTimeout(retry);
-    const ws = new WebSocket(SCRIBE);
-    socket = ws;
-    ws.onopen = () => {
-        clearInterval(ping);
-        // Traffic keeps the service worker awake while Scribe is running.
-        ping = setInterval(() => ws.readyState === WebSocket.OPEN && ws.send('{"type":"ping"}'), PING_MS);
-    };
-    ws.onmessage = (event) => void handle(ws, String(event.data));
-    ws.onclose = () => {
-        clearInterval(ping);
-        if (socket === ws)
-            socket = null;
-        retry = setTimeout(connect, RETRY_MS);
-    };
+    try {
+        let misses = 0;
+        for (let port = FIRST_PORT; port < FIRST_PORT + PORTS && misses < 2; port++) {
+            if (sockets.has(port) || (await open(port)))
+                misses = 0;
+            else
+                misses++;
+        }
+    }
+    finally {
+        scanning = false;
+        // Keep looking while no Scribe is running; once one is, it tells us
+        // about new windows itself.
+        if (sockets.size === 0)
+            retry = setTimeout(connect, RETRY_MS);
+    }
+}
+function open(port) {
+    return new Promise((resolve) => {
+        const ws = new WebSocket(`ws://127.0.0.1:${port}`);
+        let settled = false;
+        const done = (ok) => {
+            if (!settled) {
+                settled = true;
+                resolve(ok);
+            }
+        };
+        ws.onmessage = (event) => void handle(ws, String(event.data));
+        ws.onerror = () => done(false);
+        ws.onclose = () => done(false);
+        ws.onopen = () => {
+            sockets.set(port, ws);
+            // Traffic keeps the service worker awake while Scribe is running.
+            const ping = setInterval(() => ws.readyState === WebSocket.OPEN && ws.send('{"type":"ping"}'), PING_MS);
+            ws.onclose = () => {
+                clearInterval(ping);
+                if (sockets.get(port) === ws)
+                    sockets.delete(port);
+                if (sockets.size === 0)
+                    retry = setTimeout(connect, RETRY_MS);
+            };
+            done(true);
+        };
+    });
 }
 async function handle(ws, raw) {
     let req;
@@ -42,6 +82,10 @@ async function handle(ws, raw) {
         req = JSON.parse(raw);
     }
     catch {
+        return;
+    }
+    if (req.type === "scan") {
+        connect();
         return;
     }
     let reply;

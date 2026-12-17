@@ -4,16 +4,24 @@ Scribe types out text one key at a time, the way a person would, from a small ov
 
 ## The HUD
 
-It floats above your other windows and, by default, clicking it doesn't take focus away from the app you're typing into. Drag any empty part of it to move it. Right-click for the quick menu.
+It floats above your other windows and, by default, clicking it doesn't take focus away from the app you're typing into. Drag it by anything that isn't a button (the title, the text, the gaps) to move it. Right-click for the quick menu.
 
-It's a glass panel in white and blue, or dark if you prefer (Settings > Theme, or the ☀/🌙 button; "Match Windows" follows your Windows app mode). On Windows, Scribe frosts whatever is behind it: it grabs that part of the screen a dozen times a second, blurs it, and draws it inside the HUD's outline, with a glossy rim and a soft highlight on top. Windows' own blur can't follow a rounded shape, which is why Scribe does it itself. While frosting is on, Windows leaves the HUD out of screenshots and screen recordings.
+It's a frosted glass panel, light or dark (Settings > Theme, or the ☀/🌙 button; "Match Windows" follows your Windows app mode). On Windows, Scribe frosts whatever is behind it: it grabs that part of the screen a dozen times a second, blurs it, and draws it inside the HUD's outline, with a glossy rim and a soft highlight on top. Windows' own blur can't follow a rounded shape, which is why Scribe does it itself. While frosting is on, Windows leaves the HUD out of screenshots and screen recordings.
 
-- **Shapes:** rectangle, rounded (with an adjustable corner radius), pill (a slim one-line bar) and circle (a play button with a progress ring; scroll over it to change speed). The window itself is cut to the shape, so the corners really are gone and clicks there go to whatever is behind.
+- **Shapes:** rectangle, rounded (with an adjustable corner radius), pill (a slim one-line bar) and circle (a play button with a progress ring; scroll over it to change speed, ⚙ opens Settings and 🗖 takes you back to the full panel). The window itself is cut to the shape, so the corners really are gone and clicks there go to whatever is behind.
+- **Glass colour:** Pearl (plain white frost), Sky, Lavender, Mint, Blush, Honey, or any colour from the picker.
+- **Accent:** the two-colour gradient on the sliders, progress bar and Start button. Aurora (blue to violet) is the default; Lagoon, Sunset, Orchid, Meadow and Graphite are the others.
 - **Size:** drag the corner grip, or set exact width and height in Settings.
 - **Opacity:** 15% (barely-there glass) to 100% (frosted white). With "Go solid when the mouse is over it" ticked, it turns fully visible while you hover over it. You can also switch the frosting off.
 - **Text size:** 70% to 180%.
 
 Your text, settings, hotkeys and the HUD's position are saved when you close it.
+
+## Several at once
+
+Click **+** at the top of the HUD (or "Open another Scribe window" in the right-click menu, or just run `scribe.exe` again) for another Scribe. Each one has its own text, speed and lock, so you can have one typing an essay into Word while another fills in a Google Doc. They're called Scribe 1, Scribe 2 and so on; click a name (or use Settings > Name) to call it something you'll recognise. The name shows at the top of the HUD, on its window and in its tray tooltip.
+
+The hotkeys stay with Scribe 1, since Windows only lets one program own a key combination. The others use their buttons. Each extra window keeps its settings in its own folder next to Scribe 1's, and starts out looking like Scribe 1.
 
 ## Speed
 
@@ -24,6 +32,8 @@ Anywhere from 5 to 600 words per minute, and you can change it mid-sentence: dra
 ## Lock to a window (type in the background)
 
 Click into the document you want typed, then press **Ctrl+Shift+L** (or the 🔓 button). Scribe now sends every character straight to that window, so you can switch to a movie, a game or anything else and the typing carries on behind it. Press it again to unlock.
+
+As soon as locked typing starts, the HUD tucks itself away into the system tray, so it isn't floating over your movie. Click the blue quill in the corner of the taskbar to bring it back (hover over it to see how far along it is). Ctrl+Shift+H also shows and hides it. If you'd rather it stayed put, untick Settings > Typing > Background.
 
 When nothing is locked, Scribe types into whichever window has focus. While unlocked it also holds off if you're holding Ctrl, Alt or Win, or if the HUD itself has focus, so it never fires shortcuts or types into itself.
 
@@ -43,7 +53,7 @@ Then lock the same way as anywhere else: click into the Google Doc or text box, 
 
 While it types, the browser shows a bar saying "Scribe helper started debugging this browser". That's how the extension gets to type: it uses the browser's DevTools input, the same thing automated tests use. The bar goes away when typing ends. Clicking Cancel on it stops the typing.
 
-The helper only talks to Scribe on your own machine (127.0.0.1, port 47321), and Scribe only answers that one extension. It can't type into the browser's own pages (settings, the web store, other extensions).
+The helper only talks to Scribe on your own machine (127.0.0.1, ports 47321 to 47328, one per Scribe window), and Scribe only answers that one extension. Several Scribe windows can each lock onto a different tab at the same time. It can't type into the browser's own pages (settings, the web store, other extensions).
 
 The extension's source is TypeScript in `extension/src`. `background.js` is checked in so you don't need Node to use it; after changing the source, run `npm install` and `npm run build` in `extension/`.
 
@@ -75,7 +85,7 @@ Other options: `--jitter 0-100`, `--countdown <seconds>` (default 3), `--punct-p
 
 ## Getting scribe.exe
 
-Every push to `main` builds a fresh `scribe.exe` on GitHub Actions. Open the latest run under the Actions tab and download the `scribe-windows` artifact; it holds `scribe.exe` and the `chrome-extension` folder. Tagging a commit `v1.0` (or any `v*`) also attaches a zip of both to a GitHub release.
+Every push to `main` builds a fresh `scribe.exe` on GitHub Actions. Open the latest run under the Actions tab and download the `scribe-windows` artifact; it holds `scribe.exe` and the `chrome-extension` folder. Tagged versions (`v*`) land on the Releases page with `scribe.exe` on its own and a zip that also holds the `chrome-extension` folder.
 
 ## Building it yourself
 
@@ -101,8 +111,10 @@ cargo build --release --target x86_64-pc-windows-gnu
 
 `scripts/browser-test.ps1` does the same for a browser tab: it opens Edge with a throwaway profile and the helper loaded, puts Notepad in front, types into the tab, then minimizes Edge and types some more. Run it from the folder that holds `scribe.exe` and `chrome-extension`. Chrome itself no longer lets a command line load an extension, so the script can't test Chrome; pass `-Browser` with the path to Brave or another Chromium browser if you want.
 
+`scripts/multi-test.ps1` runs two Scribes at once, each typing into its own Edge tab, and checks both.
+
 ## Good to know
 
 - Windows can't let a normal app type into a program running as administrator. To type into one of those, run Scribe as administrator too.
-- Some websites and exam tools detect or block automated input. Using Scribe there is your call.
+- Plenty of websites, exams and paid-work platforms don't allow automated typing. Check their rules before pointing Scribe at them.
 - On a dark taskbar the icon is a black quill on a transparent background, so it can be hard to see.

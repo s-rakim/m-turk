@@ -2,12 +2,96 @@
 //! (blurred backdrop from Windows, plus a glossy tint and rim drawn by us).
 
 use eframe::egui::{
-    self, epaint::Mesh, Color32, CornerRadius, FontDefinitions, Pos2, Rect, Stroke, Vec2,
+    self, emath::Numeric, epaint::Mesh, Color32, CornerRadius, FontDefinitions, Pos2, Rect, Response,
+    Sense, Stroke, StrokeKind, Vec2,
 };
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::ops::RangeInclusive;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering::Relaxed};
 
 static DARK: AtomicBool = AtomicBool::new(false);
+static ACCENT: AtomicU8 = AtomicU8::new(0);
+static TINT: AtomicU32 = AtomicU32::new(0xFF_FF_FF);
+
+/// Two-colour gradients for sliders, progress and the Start button.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Accent {
+    #[default]
+    Aurora,
+    Lagoon,
+    Sunset,
+    Orchid,
+    Meadow,
+    Graphite,
+}
+
+impl Accent {
+    pub const ALL: [Accent; 6] =
+        [Accent::Aurora, Accent::Lagoon, Accent::Sunset, Accent::Orchid, Accent::Meadow, Accent::Graphite];
+    pub fn label(self) -> &'static str {
+        match self {
+            Accent::Aurora => "Aurora (blue to violet)",
+            Accent::Lagoon => "Lagoon (blue to teal)",
+            Accent::Sunset => "Sunset (rose to amber)",
+            Accent::Orchid => "Orchid (violet to pink)",
+            Accent::Meadow => "Meadow (green to lime)",
+            Accent::Graphite => "Graphite (slate greys)",
+        }
+    }
+    pub fn colors(self) -> (Color32, Color32) {
+        let c = Color32::from_rgb;
+        match self {
+            Accent::Aurora => (c(0x00, 0x82, 0xC9), c(0x8B, 0x5C, 0xF6)),
+            Accent::Lagoon => (c(0x00, 0x82, 0xC9), c(0x14, 0xB8, 0xA6)),
+            Accent::Sunset => (c(0xF4, 0x3F, 0x5E), c(0xF5, 0x9E, 0x0B)),
+            Accent::Orchid => (c(0x8B, 0x5C, 0xF6), c(0xEC, 0x48, 0x99)),
+            Accent::Meadow => (c(0x10, 0xB9, 0x81), c(0x84, 0xCC, 0x16)),
+            Accent::Graphite => {
+                if is_dark() {
+                    (c(0x94, 0xA3, 0xB8), c(0xE2, 0xE8, 0xF0))
+                } else {
+                    (c(0x33, 0x41, 0x55), c(0x94, 0xA3, 0xB8))
+                }
+            }
+        }
+    }
+}
+
+pub fn set_accent(a: Accent) {
+    ACCENT.store(a as u8, Relaxed);
+}
+pub fn accent() -> (Color32, Color32) {
+    Accent::ALL[ACCENT.load(Relaxed) as usize % Accent::ALL.len()].colors()
+}
+/// The accent gradient at `t` (0 = left end, 1 = right end).
+pub fn accent_at(t: f32) -> Color32 {
+    let (a, b) = accent();
+    mix(a, b, t)
+}
+
+pub fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let m = |x: u8, y: u8| lerp(x as f32, y as f32, t).round() as u8;
+    Color32::from_rgba_unmultiplied(m(a.r(), b.r()), m(a.g(), b.g()), m(a.b(), b.b()), m(a.a(), b.a()))
+}
+
+/// Glass colours offered in Settings; any other colour can be picked too.
+pub const GLASS: [(&str, [u8; 3]); 6] = [
+    ("Pearl", [255, 255, 255]),
+    ("Sky", [0, 130, 201]),
+    ("Lavender", [139, 92, 246]),
+    ("Mint", [16, 185, 129]),
+    ("Blush", [244, 63, 94]),
+    ("Honey", [245, 158, 11]),
+];
+
+pub fn set_tint(c: [u8; 3]) {
+    TINT.store(u32::from_be_bytes([0, c[0], c[1], c[2]]), Relaxed);
+}
+pub fn tint() -> [u8; 3] {
+    let [_, r, g, b] = TINT.load(Relaxed).to_be_bytes();
+    [r, g, b]
+}
 
 pub fn is_dark() -> bool {
     DARK.load(Relaxed)
@@ -144,7 +228,7 @@ pub fn apply_visuals(ctx: &egui::Context, dark: bool) {
         v.window_stroke = Stroke::new(1.0, pick(Color32::from_rgb(0xD5, 0xDB, 0xE1), Color32::from_white_alpha(30)));
         v.window_corner_radius = CornerRadius::same(12);
         v.menu_corner_radius = CornerRadius::same(12);
-        v.selection.bg_fill = blue();
+        v.selection.bg_fill = accent_at(0.5);
         v.selection.stroke = Stroke::new(1.0, Color32::WHITE);
 
         let w = &mut v.widgets;
@@ -179,14 +263,126 @@ pub fn apply_visuals(ctx: &egui::Context, dark: bool) {
         style.spacing.button_padding = Vec2::new(10.0, 4.0);
         style.spacing.item_spacing = Vec2::new(8.0, 7.0);
         style.spacing.slider_rail_height = 5.0;
+        // Labels aren't text-selectable, so dragging on them moves the HUD.
+        style.interaction.selectable_labels = false;
     });
 }
 
-/// A primary (filled blue) button.
-pub fn primary(label: &str) -> egui::Button<'static> {
-    egui::Button::new(egui::RichText::new(label.to_string()).color(Color32::WHITE).strong())
-        .fill(pick(Color32::from_rgb(0x00, 0x82, 0xC9), Color32::from_rgb(0x00, 0x82, 0xC9)))
-        .stroke(Stroke::new(1.0, pick(Color32::from_rgb(0x00, 0x6A, 0xA3), Color32::from_white_alpha(60))))
+/// The main action button: white text on the accent gradient.
+pub fn primary(ui: &mut egui::Ui, label: &str) -> Response {
+    primary_sized(ui, label, Vec2::ZERO)
+}
+
+pub fn primary_sized(ui: &mut egui::Ui, label: &str, min_size: Vec2) -> Response {
+    // Reserve a spot under the button, then paint the gradient there once we
+    // know where the button landed.
+    let under = ui.painter().add(egui::Shape::Noop);
+    let resp = ui.add(
+        egui::Button::new(egui::RichText::new(label.to_string()).color(Color32::WHITE).strong())
+            .fill(Color32::TRANSPARENT)
+            .stroke(Stroke::new(1.0, Color32::from_white_alpha(if is_dark() { 50 } else { 90 })))
+            .min_size(min_size),
+    );
+    let rect = resp.rect;
+    let lift = if resp.is_pointer_button_down_on() { -0.12 } else if resp.hovered() { 0.10 } else { 0.0 };
+    let mesh = gradient_mesh(rect, rect.height() / 2.0, (rect.left(), rect.right()), lift);
+    ui.painter().set(under, egui::Shape::mesh(mesh));
+    resp
+}
+
+/// A rounded rect filled left to right with the accent gradient. `span` is
+/// the stretch of x the whole gradient covers; `lift` brightens (+) or
+/// darkens (-) it a touch for hover and press.
+pub fn gradient_mesh(rect: Rect, radius: f32, span: (f32, f32), lift: f32) -> Mesh {
+    let shade = |c: Color32| {
+        if lift >= 0.0 {
+            mix(c, Color32::WHITE, lift)
+        } else {
+            mix(c, Color32::BLACK, -lift)
+        }
+    };
+    let col = |p: Pos2| shade(accent_at((p.x - span.0) / (span.1 - span.0).max(1.0)));
+    let pts = outline(rect, Outline::Rect { radius });
+    let mut mesh = Mesh::default();
+    mesh.colored_vertex(rect.center(), col(rect.center()));
+    for p in &pts {
+        mesh.colored_vertex(*p, col(*p));
+    }
+    let n = pts.len() as u32;
+    for i in 0..n {
+        mesh.add_triangle(0, 1 + i, 1 + (i + 1) % n);
+    }
+    mesh
+}
+
+/// A thin progress bar with the accent gradient.
+pub fn progress(ui: &mut egui::Ui, frac: f32, height: f32) -> Response {
+    let width = ui.available_width().max(24.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+    let r = height / 2.0;
+    ui.painter().rect_filled(rect, CornerRadius::same(r as u8), track());
+    let frac = frac.clamp(0.0, 1.0);
+    if frac > 0.0 {
+        let fill = Rect::from_min_size(rect.min, Vec2::new((rect.width() * frac).max(height), height));
+        ui.painter().add(gradient_mesh(fill, r, (rect.left(), rect.right()), 0.0));
+    }
+    resp
+}
+
+/// A slider rail with a gradient fill and a white knob. Pair it with a
+/// DragValue for the number (see `hud::slider`).
+pub fn rail<N: Numeric>(ui: &mut egui::Ui, value: &mut N, range: RangeInclusive<N>, log: bool) -> Response {
+    let size = Vec2::new(ui.spacing().slider_width, ui.spacing().interact_size.y);
+    let (rect, mut resp) = ui.allocate_exact_size(size, Sense::click_and_drag());
+    let (lo, hi) = (range.start().to_f64(), range.end().to_f64());
+    let log = log && lo > 0.0 && hi > lo;
+    let to_t = |v: f64| {
+        if hi <= lo {
+            0.0
+        } else if log {
+            (v.ln() - lo.ln()) / (hi.ln() - lo.ln())
+        } else {
+            (v - lo) / (hi - lo)
+        }
+    };
+    let from_t = |t: f64| if log { (lo.ln() + t * (hi.ln() - lo.ln())).exp() } else { lo + t * (hi - lo) };
+
+    let knob = Vec2::new(14.0, (size.y - 2.0).min(20.0));
+    let (x0, x1) = (rect.left() + knob.x / 2.0, rect.right() - knob.x / 2.0);
+    if let Some(p) = resp.interact_pointer_pos() {
+        let t = ((p.x - x0) / (x1 - x0).max(1.0)).clamp(0.0, 1.0) as f64;
+        let mut v = from_t(t).clamp(lo, hi);
+        if N::INTEGRAL {
+            v = v.round();
+        }
+        if v != value.to_f64() {
+            *value = N::from_f64(v);
+            resp.mark_changed();
+        }
+    }
+
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        let t = to_t(value.to_f64()).clamp(0.0, 1.0) as f32;
+        let kx = lerp(x0, x1, t);
+        let h = ui.spacing().slider_rail_height.max(4.0);
+        let cy = rect.center().y;
+        let track_rect = Rect::from_min_max(Pos2::new(rect.left(), cy - h / 2.0), Pos2::new(rect.right(), cy + h / 2.0));
+        painter.rect_filled(track_rect, CornerRadius::same((h / 2.0) as u8), track());
+        let fill = Rect::from_min_max(track_rect.min, Pos2::new(kx.max(track_rect.left() + h), track_rect.max.y));
+        painter.add(gradient_mesh(fill, h / 2.0, (track_rect.left(), track_rect.right()), 0.0));
+
+        let k = Rect::from_center_size(Pos2::new(kx, cy), knob);
+        let kr = CornerRadius::same((knob.x / 2.0) as u8);
+        painter.rect_filled(k.translate(Vec2::new(0.0, 1.0)), kr, Color32::from_black_alpha(35));
+        let ring = if resp.hovered() || resp.dragged() {
+            Stroke::new(1.5, accent_at(t))
+        } else {
+            Stroke::new(1.0, Color32::from_black_alpha(if is_dark() { 90 } else { 45 }))
+        };
+        painter.rect(k, kr, Color32::WHITE, ring, StrokeKind::Inside);
+    }
+    resp
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -249,11 +445,13 @@ pub fn paint_glass(painter: &egui::Painter, rect: Rect, kind: Outline, clarity: 
     let h = (bottom - top).max(1.0);
 
     let dark = is_dark();
-    let base = if dark { lerp(0.22, 0.90, clarity) } else { lerp(0.14, 0.88, clarity) };
+    let base = if dark { lerp(0.22, 0.90, clarity) } else { lerp(0.20, 0.90, clarity) };
+    let [tr, tg, tb] = tint().map(|v| v as f32);
+    let toward = |c: [f32; 3], t: f32| [lerp(c[0], tr, t), lerp(c[1], tg, t), lerp(c[2], tb, t)];
     let (top_rgb, bottom_rgb) = if dark {
-        ([46.0, 52.0, 64.0], [14.0, 18.0, 26.0])
+        (toward([46.0, 52.0, 64.0], 0.20), toward([14.0, 18.0, 26.0], 0.16))
     } else {
-        ([255.0, 255.0, 255.0], [226.0, 239.0, 250.0])
+        (toward([255.0; 3], 0.08), toward([255.0; 3], 0.24))
     };
     // Brighter towards the top, like light catching curved glass, and a
     // deeper tint lower down that gives the glass some body.

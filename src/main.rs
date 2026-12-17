@@ -6,8 +6,10 @@ mod bridge;
 mod engine;
 mod hotkeys;
 mod hud;
+mod instance;
 mod target;
 mod theme;
+mod tray;
 
 use clap::Parser;
 use engine::{Shared, Status};
@@ -71,7 +73,12 @@ fn main() {
         std::process::exit(run_cli(&args));
     }
 
-    if let Err(e) = hud::run(args.profile.clone(), args.snapshot.clone()) {
+    let number = instance::claim();
+    let (settings, fresh) = match &args.profile {
+        Some(dir) => (Some(dir.join("app.ron")), false),
+        None => instance::settings_path(number),
+    };
+    if let Err(e) = hud::run(settings, number, fresh, args.snapshot.clone()) {
         eprintln!("scribe: couldn't open the HUD: {e}");
         std::process::exit(1);
     }

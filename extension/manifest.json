@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Scribe helper",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Lets Scribe type into a browser tab while you use other programs.",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAwSQ6kpivhv5B6mxO1kxNFW3RJRZczOj8F6APuQyEmEnN984DAdZY74DTrYJ9qS/pTFttvO/equ5koiB2q2gJrrD+SzTwlRHOZQZrKbS/Y4fkQu7C/pVbBV56VOEnE8vhZ+o053/BPEA6Pd5ieSY78R/eRKWJy9m9l2w12fDAuIar7E+Nj1976u1Bf1/yH+k/nwhybbnrKYn9nHG0IFRhJ5dOSCAR0at6icBWRdpVJr+PPoiEAPsXaRrg4MHlCRy6u/xbxOul4ky4o3cmYZCxiwbLvEApygskMhWhtE49WDgOcoVy/IO6N/PlyUu6h6MZUCRhGQPpgzEPFDWO2/8rRwIDAQAB",
   "minimum_chrome_version": "116",

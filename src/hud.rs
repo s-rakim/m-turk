@@ -55,14 +55,22 @@ pub struct Prefs {
     pub opacity: f32,
     pub solid_on_hover: bool,
     pub glass_blur: bool,
+    /// Colour mixed into the glass.
+    pub glass_tint: [u8; 3],
+    /// Gradient for sliders, progress and the Start button.
+    pub accent: theme::Accent,
     pub text_scale: f32,
     pub no_steal_focus: bool,
+    /// Hide in the system tray while typing into a locked window.
+    pub tuck_away: bool,
     pub wpm: u32,
     pub jitter: u32,
     pub punct_pause: u32,
     pub countdown: u32,
     pub hotkeys: Bindings,
     pub text: String,
+    /// What this window is called; empty means "Scribe 1", "Scribe 2"…
+    pub session_name: String,
 }
 
 impl Default for Prefs {
@@ -78,14 +86,18 @@ impl Default for Prefs {
             opacity: 0.55,
             solid_on_hover: false,
             glass_blur: true,
+            glass_tint: theme::GLASS[0].1,
+            accent: theme::Accent::Aurora,
             text_scale: 1.0,
             no_steal_focus: true,
+            tuck_away: true,
             wpm: 60,
             jitter: 35,
             punct_pause: 250,
             countdown: 2,
             hotkeys: Bindings::new(),
             text: String::new(),
+            session_name: String::new(),
         }
     }
 }
@@ -120,13 +132,28 @@ pub struct Hud {
     logo: Option<egui::TextureHandle>,
     dark: bool,
     theme_checked: Instant,
+    accent_applied: theme::Accent,
+    /// 1 for the first Scribe window, 2+ for the others.
+    instance: u32,
+    /// Just opened for the first time: step aside from window 1.
+    offset_pending: bool,
+    tray: Option<crate::tray::Tray>,
+    was_running: bool,
+    /// Typing a new name for this window.
+    renaming: bool,
+    title_applied: String,
 }
 
-pub fn run(profile: Option<std::path::PathBuf>, snapshot: Option<std::path::PathBuf>) -> eframe::Result {
+pub fn run(
+    settings: Option<std::path::PathBuf>,
+    instance: u32,
+    fresh: bool,
+    snapshot: Option<std::path::PathBuf>,
+) -> eframe::Result {
     let options = eframe::NativeOptions {
-        persistence_path: profile.map(|d| d.join("app.ron")),
+        persistence_path: settings,
         viewport: egui::ViewportBuilder::default()
-            .with_title("Scribe")
+            .with_title(crate::instance::name(instance))
             .with_inner_size([370.0, 420.0])
             .with_min_inner_size([60.0, 30.0])
             .with_decorations(false)
@@ -144,7 +171,7 @@ pub fn run(profile: Option<std::path::PathBuf>, snapshot: Option<std::path::Path
         "Scribe",
         options,
         Box::new(|cc| {
-            let mut hud = Hud::new(cc);
+            let mut hud = Hud::new(cc, instance, fresh);
             hud.snapshot = snapshot.map(|p| (p, Instant::now() + Duration::from_secs(3)));
             Ok(Box::new(hud))
         }),
@@ -162,11 +189,16 @@ fn window_handle(cc: &eframe::CreationContext<'_>) -> usize {
 }
 
 impl Hud {
-    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    fn new(cc: &eframe::CreationContext<'_>, instance: u32, fresh: bool) -> Self {
         let mut prefs: Prefs = cc
             .storage
             .and_then(|s| eframe::get_value(s, PREFS_KEY))
             .unwrap_or_default();
+        if fresh {
+            // A new window starts with window 1's look but not its text or name.
+            prefs.text.clear();
+            prefs.session_name.clear();
+        }
         if prefs.version.0 < PREFS_VERSION {
             // Older builds defaulted to a solid-on-hover square panel, which
             // hid both the glass and the rounded corners.
@@ -180,6 +212,9 @@ impl Hud {
 
         theme::install_fonts(&cc.egui_ctx);
         let dark = prefs.theme.resolve();
+        theme::set_accent(prefs.accent);
+        theme::set_tint(prefs.glass_tint);
+        let prefs_accent = prefs.accent;
         theme::apply_visuals(&cc.egui_ctx, dark);
 
         let shared = Arc::new(Shared::default());
@@ -202,7 +237,22 @@ impl Hud {
 
         let hotkey_events = Arc::new(Mutex::new(Vec::new()));
         let mut hotkeys = Hotkeys::new(&shared, &hotkey_events, &ctx);
-        let hotkey_problems = hotkeys.apply(&prefs.hotkeys);
+        // Global hotkeys can only belong to one program, so they stay with
+        // the first Scribe window.
+        let hotkey_problems = if instance == 1 { hotkeys.apply(&prefs.hotkeys) } else { Vec::new() };
+
+        let tray = {
+            let events = Arc::clone(&hotkey_events);
+            let ctx = ctx.clone();
+            let name = match prefs.session_name.trim() {
+                "" => crate::instance::name(instance),
+                n => n.to_string(),
+            };
+            crate::tray::Tray::new(&name, move || {
+                events.lock().unwrap().push(hotkeys::Event::ToggleHidden);
+                ctx.request_repaint();
+            })
+        };
 
 
         let base_text = egui::Style::default()
@@ -236,11 +286,42 @@ impl Hud {
             logo: load_logo(&cc.egui_ctx),
             dark,
             theme_checked: Instant::now(),
+            accent_applied: prefs_accent,
+            instance,
+            offset_pending: fresh,
+            tray,
+            was_running: false,
+            renaming: false,
+            title_applied: String::new(),
         }
+    }
+
+    fn session_name(&self) -> String {
+        match self.prefs.session_name.trim() {
+            "" => crate::instance::name(self.instance),
+            n => n.to_string(),
+        }
+    }
+
+    fn set_renaming(&mut self, on: bool, ctx: &egui::Context) {
+        if self.renaming != on {
+            self.renaming = on;
+            self.refresh_focus_mode(Some(ctx));
+        }
+    }
+
+    fn apply_hotkeys(&mut self) {
+        self.hotkey_problems = if self.instance == 1 { self.hotkeys.apply(&self.prefs.hotkeys) } else { Vec::new() };
     }
 
     fn running(&self) -> bool {
         self.shared.running.load(Relaxed)
+    }
+
+    fn open_another(&self) {
+        if let Err(e) = crate::instance::open_another() {
+            self.shared.set_message(format!("Couldn't open another window: {e}"));
+        }
     }
 
     fn locked(&self) -> Option<LockTarget> {
@@ -297,7 +378,7 @@ impl Hud {
 
     /// Text editing and hotkey recording need real keyboard focus.
     fn want_keyboard(&self) -> bool {
-        self.editing || self.recording.is_some()
+        self.editing || self.recording.is_some() || self.renaming
     }
 
     fn refresh_focus_mode(&self, ctx: Option<&egui::Context>) {
@@ -328,7 +409,7 @@ impl Hud {
             self.prefs.hotkeys.insert(a.id().to_string(), keys);
         }
         self.recording = None;
-        self.hotkey_problems = self.hotkeys.apply(&self.prefs.hotkeys);
+        self.apply_hotkeys();
         self.refresh_focus_mode(None);
     }
 
@@ -356,6 +437,44 @@ impl Hud {
                     return;
                 }
                 Err(e) => self.record_error = e,
+            }
+        }
+    }
+
+    /// Get out of the way once locked typing starts, keep the tray tooltip
+    /// current, and step a brand-new window aside so it doesn't sit exactly
+    /// on top of window 1.
+    fn tuck_and_tray(&mut self, ctx: &egui::Context) {
+        let running = self.running();
+        if running && !self.was_running && self.prefs.tuck_away && self.tray.is_some() && self.locked().is_some() && !self.hidden {
+            self.hidden = true;
+            ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+        }
+        self.was_running = running;
+
+        if self.tray.is_some() {
+            let (status, _) = self.status_text();
+            let name = self.session_name();
+            let tip = match self.locked() {
+                Some(t) if running => format!("{name}: {status} into {}", t.title),
+                _ => format!("{name}: {status}"),
+            };
+            if let Some(tray) = &mut self.tray {
+                tray.set_tip(&tip);
+            }
+        }
+
+        let title = self.session_name();
+        if title != self.title_applied {
+            ctx.send_viewport_cmd(ViewportCommand::Title(title.clone()));
+            self.title_applied = title;
+        }
+
+        if self.offset_pending {
+            if let Some(r) = ctx.input(|i| i.viewport().outer_rect) {
+                self.offset_pending = false;
+                let step = 36.0 * (self.instance.saturating_sub(1)) as f32;
+                ctx.send_viewport_cmd(ViewportCommand::OuterPosition(r.min + Vec2::splat(step)));
             }
         }
     }
@@ -394,6 +513,12 @@ impl Hud {
                 self.dark = dark;
                 theme::apply_visuals(ctx, dark);
             }
+        }
+        theme::set_tint(self.prefs.glass_tint);
+        if self.prefs.accent != self.accent_applied {
+            self.accent_applied = self.prefs.accent;
+            theme::set_accent(self.prefs.accent);
+            theme::apply_visuals(ctx, self.dark);
         }
         let want_blur = self.prefs.glass_blur;
         if want_blur != self.blur_on {
@@ -588,6 +713,10 @@ impl Hud {
             self.paste();
             ui.close();
         }
+        if ui.button("➕ Open another Scribe window").clicked() {
+            self.open_another();
+            ui.close();
+        }
         let start_key = self.keys(Action::StartPause);
         let label = if self.running() {
             format!("⏯ Pause / resume ({start_key})")
@@ -625,12 +754,10 @@ impl Hud {
                 }
             }
         });
-        ui.add(
-            egui::Slider::new(&mut self.prefs.opacity, 0.15..=1.0)
-                .text("Opacity")
-                .show_value(false)
-                .trailing_fill(true),
-        );
+        ui.horizontal(|ui| {
+            theme::rail(ui, &mut self.prefs.opacity, 0.15..=1.0, false);
+            ui.label("Opacity");
+        });
         if ui.button("⚙ Settings…").clicked() {
             self.show_settings = true;
             ui.close();
@@ -654,13 +781,39 @@ impl Hud {
                 let h = ui.text_style_height(&TextStyle::Body) * 1.35;
                 ui.add(egui::Image::new((logo.id(), Vec2::splat(h))));
             }
-            ui.label(RichText::new("Scribe").strong().size(ui.text_style_height(&TextStyle::Body) * 1.1).color(theme::text()));
+            let size = ui.text_style_height(&TextStyle::Body) * 1.1;
+            if self.renaming {
+                let hint = crate::instance::name(self.instance);
+                let r = ui.add(
+                    egui::TextEdit::singleline(&mut self.prefs.session_name)
+                        .hint_text(hint)
+                        .font(FontId::proportional(size))
+                        .char_limit(40)
+                        .desired_width(150.0),
+                );
+                if !r.has_focus() && !r.lost_focus() {
+                    r.request_focus();
+                }
+                if r.lost_focus() {
+                    self.set_renaming(false, &ctx);
+                }
+            } else {
+                let r = ui
+                    .add(egui::Label::new(RichText::new(self.session_name()).strong().size(size).color(theme::text())).sense(Sense::click()))
+                    .on_hover_text("Click to rename this window");
+                if r.clicked() {
+                    self.set_renaming(true, &ctx);
+                }
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui.small_button("×").on_hover_text("Quit").clicked() {
                     ctx.send_viewport_cmd(ViewportCommand::Close);
                 }
                 if ui.small_button("⚙").on_hover_text("Size, shape, glass, theme, hotkeys…").clicked() {
                     self.show_settings = true;
+                }
+                if ui.small_button("+").on_hover_text("Open another Scribe window, to type into a second document at the same time").clicked() {
+                    self.open_another();
                 }
                 let (icon, next) = if self.dark { ("☀", theme::Mode::Light) } else { ("🌙", theme::Mode::Dark) };
                 if ui.small_button(icon).on_hover_text("Switch light / dark").clicked() {
@@ -720,12 +873,7 @@ impl Hud {
                 self.shared.nudge_wpm(-5);
                 wpm = self.shared.wpm.load(Relaxed);
             }
-            let r = ui.add(
-                egui::Slider::new(&mut wpm, MIN_WPM..=MAX_WPM)
-                    .logarithmic(true)
-                    .trailing_fill(true)
-                    .suffix(" wpm"),
-            );
+            let r = slider(ui, &mut wpm, MIN_WPM..=MAX_WPM, true, |d| d.suffix(" wpm"));
             if r.changed() {
                 self.shared.wpm.store(wpm, Relaxed);
             }
@@ -736,8 +884,7 @@ impl Hud {
         ui.horizontal(|ui| {
             ui.label(RichText::new("Human feel").color(theme::text()));
             let mut j = self.shared.jitter.load(Relaxed);
-            if ui
-                .add(egui::Slider::new(&mut j, 0..=100).suffix("%").trailing_fill(true))
+            if slider(ui, &mut j, 0..=100, false, |d| d.suffix("%"))
                 .on_hover_text("0% = every key on an exact beat. Higher = uneven, like a person.")
                 .changed()
             {
@@ -752,7 +899,7 @@ impl Hud {
                 (true, true) => "▶ Resume",
                 (true, false) => "⏸ Pause",
             };
-            if ui.add(theme::primary(label)).on_hover_text(self.keys(Action::StartPause)).clicked() {
+            if theme::primary(ui, label).on_hover_text(self.keys(Action::StartPause)).clicked() {
                 self.start_or_toggle();
             }
             if ui
@@ -772,7 +919,7 @@ impl Hud {
         ui.add(egui::Label::new(RichText::new(where_to).small().color(theme::muted())).truncate());
 
         let (status, color) = self.status_text();
-        ui.add(egui::ProgressBar::new(self.progress()).desired_height(5.0).fill(theme::blue()));
+        theme::progress(ui, self.progress(), 5.0);
         ui.add(egui::Label::new(RichText::new(status).small().color(color)).truncate());
     }
 
@@ -801,7 +948,7 @@ impl Hud {
         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             let tip = format!("Start / pause ({})", self.keys(Action::StartPause));
-            if ui.add(theme::primary(self.play_label())).on_hover_text(tip).clicked() {
+            if theme::primary(ui, &self.play_label()).on_hover_text(tip).clicked() {
                 self.start_or_toggle();
             }
             let stop = format!("Stop ({})", self.keys(Action::Stop));
@@ -818,8 +965,7 @@ impl Hud {
                     self.show_settings = true;
                 }
                 let (status, _) = self.status_text();
-                ui.add(egui::ProgressBar::new(self.progress()).desired_height(5.0).fill(theme::blue()))
-                    .on_hover_text(status);
+                theme::progress(ui, self.progress(), 5.0).on_hover_text(status);
             });
         });
     }
@@ -831,15 +977,15 @@ impl Hud {
 
         // Progress ring
         painter.circle_stroke(c, r - 7.0, Stroke::new(4.0, theme::track()));
-        arc(&painter, c, r - 7.0, self.progress(), Stroke::new(4.0, theme::blue()));
+        arc(&painter, c, r - 7.0, self.progress(), 4.0);
 
         // Play / pause
         let br = r * 0.40;
         let btn = Rect::from_center_size(c - Vec2::new(0.0, r * 0.08), Vec2::splat(br * 2.0));
         let resp = ui.interact(btn, ui.scope_id().with("play"), Sense::click());
-        let fill = if resp.hovered() { theme::blue_dark() } else { theme::blue() };
+        let lift = if resp.hovered() { 0.10 } else { 0.0 };
         painter.circle_filled(btn.center() + Vec2::new(0.0, 1.5), br, Color32::from_black_alpha(25));
-        painter.circle_filled(btn.center(), br, fill);
+        painter.add(theme::gradient_mesh(btn, br, (btn.left(), btn.right()), lift));
         painter.circle_stroke(btn.center(), br - 1.0, Stroke::new(1.0, Color32::from_white_alpha(90)));
         painter.text(
             btn.center(),
@@ -849,7 +995,8 @@ impl Hud {
             Color32::WHITE,
         );
         let (status, _) = self.status_text();
-        if resp.on_hover_text(format!("{status}\nScroll to change speed · right-click for more")).clicked() {
+        let name = self.session_name();
+        if resp.on_hover_text(format!("{name}: {status}\nScroll to change speed · right-click for more")).clicked() {
             self.start_or_toggle();
         }
 
@@ -868,6 +1015,32 @@ impl Hud {
                 FontId::proportional((r * 0.16).max(9.0)),
                 theme::text(),
             );
+        }
+
+        // Two small buttons low on either side: settings, and back to the
+        // full panel.
+        let size = (r * 0.26).max(18.0);
+        let ctx = ui.ctx().clone();
+        for (dx, icon, tip, id) in [
+            (-1.0, "⚙", "Settings (shape, size, glass…)", "circle-settings"),
+            (1.0, "🗖", "Back to the full panel", "circle-panel"),
+        ] {
+            let at = Pos2::new(c.x + dx * r * 0.60, c.y + r * 0.40);
+            let hit = Rect::from_center_size(at, Vec2::splat(size));
+            let b = ui.interact(hit, ui.scope_id().with(id), Sense::click());
+            let fill = if b.hovered() { theme::accent_at(if dx < 0.0 { 0.0 } else { 1.0 }) } else { theme::field_fill() };
+            let ink = if b.hovered() { Color32::WHITE } else { theme::text() };
+            painter.circle_filled(at, size / 2.0, fill);
+            painter.circle_stroke(at, size / 2.0, Stroke::new(1.0, theme::field_stroke()));
+            painter.text(at, Align2::CENTER_CENTER, icon, FontId::proportional(size * 0.62), ink);
+            if b.on_hover_text(tip).clicked() {
+                if dx < 0.0 {
+                    self.show_settings = true;
+                } else {
+                    self.prefs.shape = Shape::Rounded;
+                }
+                ctx.request_repaint();
+            }
         }
 
         // Scroll wheel over the bubble changes speed.
@@ -889,7 +1062,7 @@ impl Hud {
         ui.horizontal(|ui| {
             ui.label(RichText::new("Settings").strong().size(ui.text_style_height(&TextStyle::Body) * 1.15).color(theme::text()));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.add(theme::primary("Done")).clicked() {
+                if theme::primary(ui, "Done").clicked() {
                     if self.recording.is_some() {
                         self.finish_recording(None);
                     }
@@ -901,6 +1074,19 @@ impl Hud {
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             section(ui, "Look");
             egui::Grid::new("look").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
+                ui.label("Name");
+                let hint = crate::instance::name(self.instance);
+                let r = ui
+                    .add(egui::TextEdit::singleline(&mut self.prefs.session_name).hint_text(hint).char_limit(40).desired_width(170.0))
+                    .on_hover_text("Shows at the top of the HUD, on the window and in the tray, so you can tell Scribes apart.");
+                if r.clicked() || r.gained_focus() {
+                    self.set_renaming(true, &ctx);
+                }
+                if r.lost_focus() {
+                    self.set_renaming(false, &ctx);
+                }
+                ui.end_row();
+
                 ui.label("Theme");
                 ui.horizontal_wrapped(|ui| {
                     for m in theme::Mode::ALL {
@@ -922,38 +1108,65 @@ impl Hud {
                     Shape::Rectangle | Shape::Rounded => {
                         if p.shape == Shape::Rounded {
                             ui.label("Corner radius");
-                            ui.add(egui::Slider::new(&mut p.radius, 4.0..=48.0).suffix(" px").trailing_fill(true));
+                            slider(ui, &mut p.radius, 4.0..=48.0, false, |d| d.suffix(" px").max_decimals(0));
                             ui.end_row();
                         }
                         ui.label("Width");
-                        ui.add(egui::Slider::new(&mut p.panel_size[0], 260.0..=1000.0).suffix(" px").trailing_fill(true));
+                        slider(ui, &mut p.panel_size[0], 260.0..=1000.0, false, |d| d.suffix(" px").max_decimals(0));
                         ui.end_row();
                         ui.label("Height");
-                        ui.add(egui::Slider::new(&mut p.panel_size[1], 260.0..=1000.0).suffix(" px").trailing_fill(true));
+                        slider(ui, &mut p.panel_size[1], 260.0..=1000.0, false, |d| d.suffix(" px").max_decimals(0));
                         ui.end_row();
                     }
                     Shape::Pill => {
                         ui.label("Width");
-                        ui.add(egui::Slider::new(&mut p.pill_size[0], 280.0..=900.0).suffix(" px").trailing_fill(true));
+                        slider(ui, &mut p.pill_size[0], 280.0..=900.0, false, |d| d.suffix(" px").max_decimals(0));
                         ui.end_row();
                         ui.label("Height");
-                        ui.add(egui::Slider::new(&mut p.pill_size[1], 36.0..=90.0).suffix(" px").trailing_fill(true));
+                        slider(ui, &mut p.pill_size[1], 36.0..=90.0, false, |d| d.suffix(" px").max_decimals(0));
                         ui.end_row();
                     }
                     Shape::Circle => {
                         ui.label("Diameter");
-                        ui.add(egui::Slider::new(&mut p.circle_size, 80.0..=320.0).suffix(" px").trailing_fill(true));
+                        slider(ui, &mut p.circle_size, 80.0..=320.0, false, |d| d.suffix(" px").max_decimals(0));
                         ui.end_row();
                     }
                 }
 
                 ui.label("Opacity");
-                ui.add(
-                    egui::Slider::new(&mut p.opacity, 0.15..=1.0)
-                        .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
-                        .trailing_fill(true),
-                );
+                slider(ui, &mut p.opacity, 0.15..=1.0, false, percent);
                 ui.end_row();
+
+                ui.label("Glass colour");
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    for (name, c) in theme::GLASS {
+                        let color = Color32::from_rgb(c[0], c[1], c[2]);
+                        if swatch(ui, color, p.glass_tint == c, name).clicked() {
+                            p.glass_tint = c;
+                        }
+                    }
+                    let preset = theme::GLASS.iter().any(|(_, c)| *c == p.glass_tint);
+                    ui.add_space(4.0);
+                    ui.color_edit_button_srgb(&mut p.glass_tint).on_hover_text(if preset {
+                        "Pick any colour"
+                    } else {
+                        "Your own colour"
+                    });
+                });
+                ui.end_row();
+
+                ui.label("Accent");
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    for a in theme::Accent::ALL {
+                        if accent_chip(ui, a, p.accent == a).clicked() {
+                            p.accent = a;
+                        }
+                    }
+                });
+                ui.end_row();
+
                 ui.label("Glass");
                 ui.vertical(|ui| {
                     ui.checkbox(&mut p.glass_blur, "Frost what's behind the HUD")
@@ -962,11 +1175,7 @@ impl Hud {
                 });
                 ui.end_row();
                 ui.label("Text size");
-                ui.add(
-                    egui::Slider::new(&mut p.text_scale, 0.7..=1.8)
-                        .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
-                        .trailing_fill(true),
-                );
+                slider(ui, &mut p.text_scale, 0.7..=1.8, false, percent);
                 ui.end_row();
             });
 
@@ -975,28 +1184,25 @@ impl Hud {
                 let s = &self.shared;
                 let mut wpm = s.wpm.load(Relaxed);
                 ui.label("Speed");
-                if ui
-                    .add(egui::Slider::new(&mut wpm, MIN_WPM..=MAX_WPM).logarithmic(true).suffix(" wpm").trailing_fill(true))
-                    .changed()
-                {
+                if slider(ui, &mut wpm, MIN_WPM..=MAX_WPM, true, |d| d.suffix(" wpm")).changed() {
                     s.wpm.store(wpm, Relaxed);
                 }
                 ui.end_row();
                 let mut j = s.jitter.load(Relaxed);
                 ui.label("Human feel");
-                if ui.add(egui::Slider::new(&mut j, 0..=100).suffix("%").trailing_fill(true)).changed() {
+                if slider(ui, &mut j, 0..=100, false, |d| d.suffix("%")).changed() {
                     s.jitter.store(j, Relaxed);
                 }
                 ui.end_row();
                 let mut pp = s.punct_pause.load(Relaxed);
                 ui.label("Pause after . ! ?");
-                if ui.add(egui::Slider::new(&mut pp, 0..=1500).suffix(" ms").trailing_fill(true)).changed() {
+                if slider(ui, &mut pp, 0..=1500, false, |d| d.suffix(" ms")).changed() {
                     s.punct_pause.store(pp, Relaxed);
                 }
                 ui.end_row();
                 let mut cd = s.countdown.load(Relaxed);
                 ui.label("Countdown");
-                if ui.add(egui::Slider::new(&mut cd, 0..=10).suffix(" s").trailing_fill(true)).changed() {
+                if slider(ui, &mut cd, 0..=10, false, |d| d.suffix(" s")).changed() {
                     s.countdown.store(cd, Relaxed);
                 }
                 ui.end_row();
@@ -1010,6 +1216,17 @@ impl Hud {
                 {
                     self.prefs.no_steal_focus = nsf;
                     self.refresh_focus_mode(None);
+                }
+                ui.end_row();
+
+                ui.label("Background");
+                let mut tuck = self.prefs.tuck_away;
+                if ui
+                    .checkbox(&mut tuck, "Tuck into the tray while typing into a locked window")
+                    .on_hover_text("The HUD hides as soon as locked typing starts. Click the blue quill in the taskbar corner to bring it back.")
+                    .changed()
+                {
+                    self.prefs.tuck_away = tuck;
                 }
                 ui.end_row();
 
@@ -1030,6 +1247,18 @@ impl Hud {
             });
 
             section(ui, "Hotkeys");
+            if self.instance > 1 {
+                ui.label(
+                    RichText::new("Hotkeys belong to the first Scribe window. Use the buttons here, or its hotkeys for it.")
+                        .small()
+                        .color(theme::muted()),
+                );
+                ui.add_space(10.0);
+                if ui.button("Close this window").clicked() {
+                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                }
+                return;
+            }
             ui.label(RichText::new("They work from any app. Click one, then press the new keys. Esc cancels.").small().color(theme::muted()));
             ui.add_space(4.0);
             egui::Grid::new("hotkeys").num_columns(3).spacing([10.0, 6.0]).show(ui, |ui| {
@@ -1037,12 +1266,16 @@ impl Hud {
                     ui.label(a.label());
                     let recording = self.recording == Some(a);
                     let text = if recording { "Press keys…".to_string() } else { self.keys(a) };
-                    let btn = if recording {
-                        theme::primary(&text)
+                    let clicked = if recording {
+                        theme::primary_sized(ui, &text, Vec2::new(140.0, 0.0)).clicked()
                     } else {
-                        egui::Button::new(RichText::new(text).monospace().color(theme::blue_dark()))
+                        ui.add(
+                            egui::Button::new(RichText::new(text).monospace().color(theme::blue_dark()))
+                                .min_size(Vec2::new(140.0, 0.0)),
+                        )
+                        .clicked()
                     };
-                    if ui.add(btn.min_size(Vec2::new(140.0, 0.0))).clicked() {
+                    if clicked {
                         if recording {
                             self.finish_recording(None);
                         } else {
@@ -1056,7 +1289,7 @@ impl Hud {
                         .clicked()
                     {
                         self.prefs.hotkeys.remove(a.id());
-                        self.hotkey_problems = self.hotkeys.apply(&self.prefs.hotkeys);
+                        self.apply_hotkeys();
                     }
                     ui.end_row();
                 }
@@ -1091,24 +1324,90 @@ fn load_logo(ctx: &egui::Context) -> Option<egui::TextureHandle> {
     Some(ctx.load_texture("scribe-logo", img, egui::TextureOptions::LINEAR))
 }
 
-fn arc(painter: &egui::Painter, c: Pos2, r: f32, frac: f32, stroke: Stroke) {
+/// Progress around the circle, shading through the accent as it goes.
+fn arc(painter: &egui::Painter, c: Pos2, r: f32, frac: f32, width: f32) {
     let frac = frac.clamp(0.0, 1.0);
     if frac <= 0.0 {
         return;
     }
     let n = ((96.0 * frac).ceil() as usize).max(2);
-    let pts: Vec<Pos2> = (0..=n)
-        .map(|i| {
-            let a = -FRAC_PI_2 + TAU * frac * (i as f32 / n as f32);
-            c + r * Vec2::new(a.cos(), a.sin())
-        })
-        .collect();
-    painter.add(egui::Shape::line(pts, stroke));
+    let at = |i: usize| {
+        let a = -FRAC_PI_2 + TAU * frac * (i as f32 / n as f32);
+        c + r * Vec2::new(a.cos(), a.sin())
+    };
+    for i in 0..n {
+        let t = frac * (i as f32 + 0.5) / n as f32;
+        painter.line_segment([at(i), at(i + 1)], Stroke::new(width, theme::accent_at(t)));
+    }
+    painter.circle_filled(at(0), width / 2.0, theme::accent_at(0.0));
+    painter.circle_filled(at(n), width / 2.0, theme::accent_at(frac));
+}
+
+/// Gradient rail plus an editable number box, in place of egui's slider.
+fn slider<N: egui::emath::Numeric>(
+    ui: &mut egui::Ui,
+    value: &mut N,
+    range: std::ops::RangeInclusive<N>,
+    log: bool,
+    number: impl FnOnce(egui::DragValue<'_>) -> egui::DragValue<'_>,
+) -> egui::Response {
+    ui.horizontal(|ui| {
+        let mut r = theme::rail(ui, value, range.clone(), log);
+        let speed = if log { 0.5 } else { (range.end().to_f64() - range.start().to_f64()) / 300.0 };
+        r |= ui.add(number(egui::DragValue::new(value).range(range).speed(speed)));
+        r
+    })
+    .inner
+}
+
+/// Number box text for a 0..1 value shown as a percentage.
+fn percent(d: egui::DragValue<'_>) -> egui::DragValue<'_> {
+    d.custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
+        .custom_parser(|t| t.trim().trim_end_matches('%').trim().parse::<f64>().ok().map(|v| v / 100.0))
+}
+
+/// A round colour button for the glass colour row.
+fn swatch(ui: &mut egui::Ui, color: Color32, selected: bool, tip: &str) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::click());
+    let c = rect.center();
+    let p = ui.painter();
+    p.circle_filled(c, 9.0, color);
+    p.circle_stroke(c, 9.0, Stroke::new(1.0, Color32::from_black_alpha(45)));
+    if selected || resp.hovered() {
+        let ring = if selected { theme::accent_at(0.5) } else { theme::muted() };
+        p.circle_stroke(c, 11.0, Stroke::new(if selected { 2.0 } else { 1.0 }, ring));
+    }
+    resp.on_hover_text(tip)
+}
+
+/// A pill showing an accent gradient.
+fn accent_chip(ui: &mut egui::Ui, accent: theme::Accent, selected: bool) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(40.0, 18.0), Sense::click());
+    let (a, b) = accent.colors();
+    let pts = theme::outline(rect, Outline::Rect { radius: 9.0 });
+    let mut mesh = egui::epaint::Mesh::default();
+    let col = |q: Pos2| theme::mix(a, b, (q.x - rect.left()) / rect.width());
+    mesh.colored_vertex(rect.center(), col(rect.center()));
+    for q in &pts {
+        mesh.colored_vertex(*q, col(*q));
+    }
+    let n = pts.len() as u32;
+    for i in 0..n {
+        mesh.add_triangle(0, 1 + i, 1 + (i + 1) % n);
+    }
+    let p = ui.painter();
+    p.add(mesh);
+    if selected || resp.hovered() {
+        let ring = if selected { theme::text() } else { theme::muted() };
+        p.rect_stroke(rect.expand(2.5), 11, Stroke::new(if selected { 2.0 } else { 1.0 }, ring), egui::StrokeKind::Outside);
+    }
+    resp.on_hover_text(accent.label())
 }
 
 impl eframe::App for Hud {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.housekeeping(ctx);
+        self.tuck_and_tray(ctx);
         if self.shared.start_requested.swap(false, Relaxed) {
             self.start_or_toggle();
         }
@@ -1173,6 +1472,7 @@ impl eframe::App for Hud {
         if bg.drag_started_by(egui::PointerButton::Primary) {
             ctx.send_viewport_cmd(ViewportCommand::StartDrag);
         }
+        let bg = bg.on_hover_cursor(egui::CursorIcon::Grab);
         bg.context_menu(|ui| self.context_menu(ui));
 
         match self.current_shape() {
