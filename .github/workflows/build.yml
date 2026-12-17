@@ -21,12 +21,20 @@ jobs:
         run: cargo test --release
       - name: Build
         run: cargo build --release
+      - name: Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory dist/scribe/chrome-extension/icons -Force | Out-Null
+          Copy-Item target/release/scribe.exe dist/scribe/
+          Copy-Item extension/manifest.json, extension/background.js dist/scribe/chrome-extension/
+          Copy-Item extension/icons/*.png dist/scribe/chrome-extension/icons/
+          Compress-Archive dist/scribe/* dist/scribe-windows.zip
       - uses: actions/upload-artifact@v4
         with:
           name: scribe-windows
-          path: target/release/scribe.exe
+          path: dist/scribe
       - name: Attach to release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: target/release/scribe.exe
+          files: dist/scribe-windows.zip

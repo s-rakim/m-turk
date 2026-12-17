@@ -1,10 +1,11 @@
 //! The typing loop. Runs on its own thread and reads its knobs (speed, pause,
 //! stop) from shared atomics, so the HUD and the hotkeys can change them live.
 
+use crate::bridge::Bridge;
 use crate::target::{self, LockTarget};
 use enigo::{Direction, Enigo, Key, Keyboard, Settings};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, AtomicUsize, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -69,6 +70,8 @@ pub struct Shared {
     /// The last window other than the HUD that was in front, so Lock still
     /// picks the right one after you clicked the HUD.
     pub last_foreign: Mutex<Option<LockTarget>>,
+    /// Connection to the browser extension, when the HUD is running.
+    pub bridge: OnceLock<Arc<Bridge>>,
     repaint: Mutex<Option<Repaint>>,
 }
 
@@ -92,6 +95,7 @@ impl Default for Shared {
             own_window: AtomicUsize::new(0),
             start_requested: AtomicBool::new(false),
             last_foreign: Mutex::new(None),
+            bridge: OnceLock::new(),
             repaint: Mutex::new(None),
         }
     }
@@ -149,13 +153,32 @@ impl Shared {
     }
 
     /// What Lock should grab right now: the window in front, or if that's
-    /// the HUD itself, the window that was in front just before.
-    pub fn lock_candidate(&self) -> Option<LockTarget> {
+    /// the HUD itself, the window that was in front just before. `Ok(None)`
+    /// means there's nothing to lock onto yet.
+    pub fn lock_candidate(&self) -> Result<Option<LockTarget>, String> {
         let own = self.own_window.load(Relaxed);
-        target::capture_foreground(own).or_else(|| {
+        let found = target::capture_foreground(own).or_else(|| {
             let last = self.last_foreign.lock().unwrap().clone()?;
             target::capture_window(last.window)
-        })
+        });
+        match found {
+            Some(t) => self.prepare_lock(t).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// Browsers need their tab from the extension; other windows lock as is.
+    pub fn prepare_lock(&self, mut t: LockTarget) -> Result<LockTarget, String> {
+        if !target::is_chromium_browser(t.window) {
+            return Ok(t);
+        }
+        let bridge = self.bridge.get().filter(|b| b.connected()).ok_or_else(|| {
+            "Browsers only take background typing through the Scribe extension. Load it once (see the README), then lock again.".to_string()
+        })?;
+        let (tab, title) = bridge.active_tab(&t.title)?;
+        t.tab = Some(tab);
+        t.title = format!("{title} (browser tab)");
+        Ok(t)
     }
 
     /// Keep `last_foreign` up to date in the background.
@@ -183,6 +206,18 @@ enum Output {
     Foreground(Enigo),
     /// Characters posted straight to one window, focused or not.
     Locked(LockTarget),
+    /// A browser tab, typed into by the extension.
+    Tab(Arc<Bridge>, i64),
+}
+
+/// Lets go of a browser tab when typing ends, however it ends.
+struct ReleaseTab(Option<(Arc<Bridge>, i64)>);
+impl Drop for ReleaseTab {
+    fn drop(&mut self) {
+        if let Some((b, tab)) = self.0.take() {
+            b.release(tab);
+        }
+    }
 }
 
 impl Output {
@@ -201,6 +236,8 @@ impl Output {
                 r.map_err(|e| e.to_string())
             }
             Output::Locked(t) => target::post_char(t, c),
+            Output::Tab(_, _) if c == '\r' => Ok(()),
+            Output::Tab(b, tab) => b.type_text(*tab, c.encode_utf8(&mut [0u8; 4])),
         }
     }
 }
@@ -272,7 +309,18 @@ fn run(shared: &Shared) -> Status {
     }
 
     let lock = shared.lock.lock().unwrap().clone();
+    let mut _release = ReleaseTab(None);
     let mut out = match lock {
+        Some(LockTarget { tab: Some(tab), .. }) => match shared.bridge.get() {
+            Some(b) if b.connected() => {
+                _release = ReleaseTab(Some((Arc::clone(b), tab)));
+                Output::Tab(Arc::clone(b), tab)
+            }
+            _ => {
+                shared.set_message("The Scribe extension isn't connected, so the browser tab can't be reached.");
+                return Status::Failed;
+            }
+        },
         Some(t) => Output::Locked(t),
         None => match Enigo::new(&Settings::default()) {
             Ok(e) => Output::Foreground(e),
@@ -331,6 +379,9 @@ fn run(shared: &Shared) -> Status {
         }
         if let Err(e) = out.send(c) {
             shared.set_message(format!("Couldn't type {c:?}: {e}"));
+            if matches!(out, Output::Tab(..)) {
+                return Status::Failed;
+            }
         }
         shared.done.store(i + 1, Relaxed);
         shared.poke();

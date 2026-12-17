@@ -27,7 +27,25 @@ Click into the document you want typed, then press **Ctrl+Shift+L** (or the 🔓
 
 When nothing is locked, Scribe types into whichever window has focus. While unlocked it also holds off if you're holding Ctrl, Alt or Win, or if the HUD itself has focus, so it never fires shortcuts or types into itself.
 
-Lock mode posts characters to the window directly, without going through the keyboard. Notepad, Word, WordPad and most normal desktop apps accept this. Some browsers and Electron apps ignore it, so give it a quick test with a short paragraph first. If a window ignores it, use unlocked mode.
+Lock mode posts characters to the window directly, without going through the keyboard. Notepad, Word, WordPad and most normal desktop apps accept this. Some Electron apps ignore it, so give a new app a quick test with a short paragraph first. If a window ignores it, use unlocked mode.
+
+### Browsers (Chrome, Edge, Brave, Vivaldi, Opera)
+
+Chromium browsers throw away keystrokes sent to a window that isn't in front, so for them Scribe goes through a small helper extension instead. It sits in the `chrome-extension` folder next to `scribe.exe` (in this repo it's `extension/`). Load it once:
+
+1. Open `chrome://extensions` (or `edge://extensions`).
+2. Turn on **Developer mode** (top right in Chrome, left sidebar in Edge).
+3. Click **Load unpacked** and pick the `chrome-extension` folder.
+
+That's it. Settings > Typing > Browser in the HUD says "Helper extension connected" once Scribe and the browser have found each other (give it a few seconds after starting either one).
+
+Then lock the same way as anywhere else: click into the Google Doc or text box, press Ctrl+Shift+L, and go do something else. Scribe locks onto the tab, not the window, so you can switch tabs, cover the browser or minimize it.
+
+While it types, the browser shows a bar saying "Scribe helper started debugging this browser". That's how the extension gets to type: it uses the browser's DevTools input, the same thing automated tests use. The bar goes away when typing ends. Clicking Cancel on it stops the typing.
+
+The helper only talks to Scribe on your own machine (127.0.0.1, port 47321), and Scribe only answers that one extension. It can't type into the browser's own pages (settings, the web store, other extensions).
+
+The extension's source is TypeScript in `extension/src`. `background.js` is checked in so you don't need Node to use it; after changing the source, run `npm install` and `npm run build` in `extension/`.
 
 ## Hotkeys
 
@@ -51,13 +69,13 @@ scribe --file essay.txt --window "Document1 - Word"
                                    type into that window in the background
 ```
 
-`--window` locks onto the first open window whose title contains that text.
+`--window` locks onto the first open window whose title contains that text. If that's a browser, Scribe waits up to 40 seconds for the helper extension to connect, then types into the tab showing in that window.
 
 Other options: `--jitter 0-100`, `--countdown <seconds>` (default 3), `--punct-pause <ms>`.
 
 ## Getting scribe.exe
 
-Every push to `main` builds a fresh `scribe.exe` on GitHub Actions. Open the latest run under the Actions tab and download the `scribe-windows` artifact. Tagging a commit `v1.0` (or any `v*`) also attaches the exe to a GitHub release.
+Every push to `main` builds a fresh `scribe.exe` on GitHub Actions. Open the latest run under the Actions tab and download the `scribe-windows` artifact; it holds `scribe.exe` and the `chrome-extension` folder. Tagging a commit `v1.0` (or any `v*`) also attaches a zip of both to a GitHub release.
 
 ## Building it yourself
 
@@ -80,6 +98,8 @@ cargo build --release --target x86_64-pc-windows-gnu
 ## Testing lock mode
 
 `scripts/lock-test.ps1` opens a small text box, sends it to the background (add `-Minimize` to minimize it), has Scribe type a paragraph into it with `--window`, and checks that every character arrived.
+
+`scripts/browser-test.ps1` does the same for a browser tab: it opens Edge with a throwaway profile and the helper loaded, puts Notepad in front, types into the tab, then minimizes Edge and types some more. Run it from the folder that holds `scribe.exe` and `chrome-extension`. Chrome itself no longer lets a command line load an extension, so the script can't test Chrome; pass `-Browser` with the path to Brave or another Chromium browser if you want.
 
 ## Good to know
 

@@ -11,6 +11,8 @@ pub struct LockTarget {
     /// The control inside it that had keyboard focus when we locked
     pub focus: usize,
     pub title: String,
+    /// Set when the window is a browser and the extension gave us a tab.
+    pub tab: Option<i64>,
 }
 
 #[cfg(windows)]
@@ -55,7 +57,35 @@ mod imp {
         if fg == 0 || root(fg) == root(own) {
             return None;
         }
-        Some(LockTarget { window: fg, focus: focus_of(fg), title: window_title(fg) })
+        Some(LockTarget { window: fg, focus: focus_of(fg), title: window_title(fg), tab: None })
+    }
+
+    /// Chrome, Edge, Brave and friends: they ignore posted keystrokes while in
+    /// the background, so they go through the extension instead.
+    pub fn is_chromium_browser(hwnd: usize) -> bool {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        if !class_name(hwnd).starts_with("Chrome_WidgetWin") {
+            return false;
+        }
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(h(hwnd), &mut pid) };
+        let proc = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if proc.is_null() {
+            return false;
+        }
+        let mut buf = [0u16; 512];
+        let mut len = buf.len() as u32;
+        let ok = unsafe { QueryFullProcessImageNameW(proc, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &mut len) } != 0;
+        unsafe { CloseHandle(proc) };
+        if !ok {
+            return false;
+        }
+        let path = String::from_utf16_lossy(&buf[..len as usize]).to_lowercase();
+        let exe = path.rsplit('\\').next().unwrap_or("");
+        matches!(exe, "chrome.exe" | "msedge.exe" | "brave.exe" | "vivaldi.exe" | "opera.exe" | "chromium.exe")
     }
 
     /// A lock target for a window that may not be in front right now.
@@ -63,7 +93,7 @@ mod imp {
         if hwnd == 0 || unsafe { IsWindow(h(hwnd)) } == 0 {
             return None;
         }
-        Some(LockTarget { window: hwnd, focus: focus_of(hwnd), title: window_title(hwnd) })
+        Some(LockTarget { window: hwnd, focus: focus_of(hwnd), title: window_title(hwnd), tab: None })
     }
 
     fn focus_of(window: usize) -> usize {
@@ -123,6 +153,7 @@ mod imp {
             window: s.hit,
             focus: focus_of(s.hit),
             title: window_title(s.hit),
+            tab: None,
         })
     }
 
@@ -226,6 +257,9 @@ mod imp {
     }
     pub fn capture_window(_hwnd: usize) -> Option<LockTarget> {
         None
+    }
+    pub fn is_chromium_browser(_hwnd: usize) -> bool {
+        false
     }
     pub fn find_window(_needle: &str) -> Option<LockTarget> {
         None

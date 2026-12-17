@@ -194,7 +194,10 @@ impl Hotkeys {
                     if !shared.running.load(Relaxed) {
                         let was_locked = shared.lock.lock().unwrap().take().is_some();
                         if !was_locked {
-                            *shared.lock.lock().unwrap() = shared.lock_candidate();
+                            match shared.lock_candidate() {
+                                Ok(t) => *shared.lock.lock().unwrap() = t,
+                                Err(e) => shared.set_message(e),
+                            }
                         }
                     }
                 }

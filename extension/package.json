@@ -1,0 +1,13 @@
+{
+  "name": "scribe-helper",
+  "version": "0.2.0",
+  "private": true,
+  "description": "Chrome/Edge helper that lets Scribe type into a tab in the background.",
+  "scripts": {
+    "build": "tsc -p ."
+  },
+  "devDependencies": {
+    "@types/chrome": "^0.1.0",
+    "typescript": "^5.6.0"
+  }
+}

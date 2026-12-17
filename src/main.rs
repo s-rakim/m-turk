@@ -2,6 +2,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod backdrop;
+mod bridge;
 mod engine;
 mod hotkeys;
 mod hud;
@@ -111,7 +112,23 @@ fn run_cli(args: &Args) -> i32 {
 
     if let Some(title) = &args.window {
         match target::find_window(title) {
-            Some(t) => {
+            Some(mut t) => {
+                if target::is_chromium_browser(t.window) {
+                    // Browser tabs go through the helper extension.
+                    let bridge = shared.bridge.get_or_init(bridge::Bridge::start).clone();
+                    eprintln!("waiting for the Scribe extension in your browser...");
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(40);
+                    while !bridge.connected() && std::time::Instant::now() < deadline {
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                    }
+                    match shared.prepare_lock(t) {
+                        Ok(tab) => t = tab,
+                        Err(e) => {
+                            eprintln!("scribe: {e}");
+                            return 1;
+                        }
+                    }
+                }
                 eprintln!("locked to \"{}\"", t.title);
                 *shared.lock.lock().unwrap() = Some(t);
             }

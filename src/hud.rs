@@ -191,6 +191,7 @@ impl Hud {
         let hwnd = window_handle(cc);
         shared.own_window.store(hwnd, Relaxed);
         shared.watch_foreground();
+        let _ = shared.bridge.set(crate::bridge::Bridge::start());
         target::set_no_activate(hwnd, prefs.no_steal_focus);
 
         let ctx = cc.egui_ctx.clone();
@@ -280,8 +281,12 @@ impl Hud {
             return;
         }
         match self.shared.lock_candidate() {
-            Some(t) => *self.shared.lock.lock().unwrap() = Some(t),
-            None => {
+            Ok(Some(t)) => {
+                *self.shared.lock.lock().unwrap() = Some(t);
+                self.shared.set_message("");
+            }
+            Err(e) => self.shared.set_message(e),
+            Ok(None) => {
                 // The HUD itself has focus, so give the user a moment to click
                 // the window they mean.
                 self.lock_wait_until = Some(Instant::now() + Duration::from_secs(5));
@@ -367,9 +372,14 @@ impl Hud {
         }
         if let Some(until) = self.lock_wait_until {
             if let Some(t) = target::capture_foreground(self.hwnd) {
-                *self.shared.lock.lock().unwrap() = Some(t);
                 self.lock_wait_until = None;
-                self.shared.set_message("");
+                match self.shared.prepare_lock(t) {
+                    Ok(t) => {
+                        *self.shared.lock.lock().unwrap() = Some(t);
+                        self.shared.set_message("");
+                    }
+                    Err(e) => self.shared.set_message(e),
+                }
             } else if Instant::now() > until {
                 self.lock_wait_until = None;
                 self.shared.set_message("Lock cancelled: no other window was clicked.");
@@ -1002,6 +1012,21 @@ impl Hud {
                     self.refresh_focus_mode(None);
                 }
                 ui.end_row();
+
+                if target::CAN_LOCK {
+                    ui.label("Browser");
+                    let helper = s.bridge.get().map(|b| (b.listening.load(Relaxed), b.connected()));
+                    let (text, color) = match helper {
+                        Some((_, true)) => ("Helper extension connected", theme::blue()),
+                        Some((false, _)) => ("Another Scribe is talking to the browser", theme::warn()),
+                        _ => ("Helper extension not loaded", theme::muted()),
+                    };
+                    ui.label(RichText::new(text).color(color)).on_hover_text(
+                        "Lock onto a Chrome or Edge tab needs the small helper in the chrome-extension folder. \
+                         Load it once from chrome://extensions (Developer mode > Load unpacked).",
+                    );
+                    ui.end_row();
+                }
             });
 
             section(ui, "Hotkeys");
