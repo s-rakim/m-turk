@@ -4,6 +4,9 @@ on:
   push:
     branches: [main]
     tags: ["v*"]
+  # Publishing a release from the GitHub page builds and attaches the files.
+  release:
+    types: [published]
   pull_request:
   workflow_dispatch:
 
