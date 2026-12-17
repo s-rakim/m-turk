@@ -1482,6 +1482,8 @@ impl eframe::App for Hud {
         }
         if let Some((c0, w0)) = self.drag {
             if ctx.input(|i| i.pointer.primary_down()) {
+                // The four-way arrows only while it's actually moving.
+                ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
                 if let Some(c) = target::cursor_pos() {
                     target::move_window(self.hwnd, w0.0 + c.0 - c0.0, w0.1 + c.1 - c0.1);
                 }
@@ -1490,7 +1492,7 @@ impl eframe::App for Hud {
                 self.drag = None;
             }
         }
-        let bg = bg.on_hover_cursor(egui::CursorIcon::Grab);
+
         bg.context_menu(|ui| self.context_menu(ui));
 
         match self.current_shape() {
